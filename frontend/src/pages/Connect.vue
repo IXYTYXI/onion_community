@@ -1,6 +1,5 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import PageBreadcrumb from '../components/PageBreadcrumb.vue';
 import { auth } from '../services/auth.js';
 import { fetchOwsCopyStats, installPrompt, installUrl, recordOwsCopy } from '../services/ows-connect.js';
 import { renderInstallMarkdown } from '../services/markdown.js';
@@ -137,7 +136,6 @@ onUnmounted(() => {
 
 <template>
   <main class="connect-page wrap" id="main-content">
-    <PageBreadcrumb current="接入 OWS" />
     <header class="connect-intro">
       <h1>把公司知识，接到你的 Agent</h1>
       <p>查资料、看原文、提交知识，在你熟悉的 AI 工具里完成。</p>
