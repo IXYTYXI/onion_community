@@ -22,7 +22,10 @@ const filteredHistory = computed(() =>
 const groupedHistory = computed(() => {
   const map = new Map();
   for (const item of filteredHistory.value) {
-    const key = item.appId || item.subdomain || item.id;
+    if (item.appUpdatable === false && !item.appOnline && props.job?.id !== item.id) {
+      continue;
+    }
+    const key = item.subdomain || item.appId || item.id;
     const existing = map.get(key);
     if (!existing) {
       map.set(key, { latest: item, count: 1 });
