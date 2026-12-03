@@ -209,7 +209,7 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
         <PageHeading>一键部署<span class="deployment-dot">.</span></PageHeading>
         <p>从代码仓库，到你的应用。</p>
       </div>
-      <a class="deploy-skill-download" href="/assets/awesome-deploy-protocol-20261117-r4.zip" download="awesome-deploy-protocol-20261117-r4.zip" title="下载完整 Skill 安装包（r4）">
+      <a class="deploy-skill-download" href="/assets/awesome-deploy-protocol-20261203-r5.zip" download="awesome-deploy-protocol-20261203-r5.zip" title="下载完整 Skill 安装包（r5，支持 Git 仓库与压缩包交付）">
         <Icon name="file-down" />下载部署配置 Skill
       </a>
     </header>
@@ -607,7 +607,7 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                       <span class="archive-icon"><Icon name="folder" /></span>
                       <div class="archive-meta">
                         <strong>点击选择文件，或将代码压缩包拖拽到此处</strong>
-                        <span>支持 <code>.zip</code> / <code>.tar.gz</code> · 大小不超过 <strong>10 MB</strong></span>
+                        <span>支持 <code>.zip</code> / <code>.tar.gz</code> / <code>.tgz</code> / <code>.tar</code> · 大小不超过 <strong>10 MB</strong></span>
                       </div>
                       <span class="archive-choose-pill">选择压缩包</span>
                     </template>
@@ -622,7 +622,7 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                 </p>
               </template>
               <template v-else-if="step === 2">
-                <p class="step-description">根据仓库配置填写应用运行所需的密钥。已配置的值不会显示或覆盖。</p>
+                <p class="step-description">根据部署配置填写应用运行所需的密钥。已配置的值不会显示或覆盖。</p>
                 <DeploymentPreflightSecrets
                   v-if="preflight"
                   ref="secretFields"
