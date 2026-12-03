@@ -444,20 +444,23 @@ def test_same_key_changed_payload_rejected(deploy):
 
 def test_update_queued_application_cannot_bypass_submission_guard(deploy):
     job = queued(deploy)
+    assert not deploy.name_available(person(1), "demo")
+    assert not deploy.name_available(person(2), "demo")
     payload = dict(job["input"], appId=job["app_id"])
     with pytest.raises(DeployError) as exc:
         deploy.store.enqueue(payload, "second", actor=deploy.actor(person(1)))
     assert exc.value.code == "DEPLOYMENT_CONFLICT"
     terminal_state(deploy, job["id"], status="failed", phase="source")
-    assert (
-        deploy.store.enqueue(payload, "retry", actor=deploy.actor(person(1)))["id"]
-        != job["id"]
-    )
-    # Failed applications retain identity and can only be retried as existing apps.
-    assert not deploy.name_available(person(2), "demo")
+    # Never-succeeded failed deployments immediately release the name for any new deployment.
+    assert deploy.name_available(person(1), "demo")
+    assert deploy.name_available(person(2), "demo")
     assert deploy.name_available(person(1), "demo", job["app_id"])
     with pytest.raises(DeployError):
         deploy.name_available(person(2), "demo", job["app_id"])
+    retry_job = deploy.store.enqueue(payload, "retry", actor=deploy.actor(person(1)))
+    assert retry_job["id"] != job["id"]
+    # While the retry job is queued/running, the name is reserved again.
+    assert not deploy.name_available(person(2), "demo")
 
 
 def test_recovery_blocks_update_and_failed_rename_is_rejected(deploy):
@@ -720,12 +723,12 @@ def test_legacy_name_migration_respects_current_binding_and_completed_offline(de
     from app.deployment.store import CommunityDeploymentStore
 
     job = queued(deploy)
-    terminal_state(deploy, job["id"], status="failed")
+    terminal_state(deploy, job["id"], status="succeeded")
     with deploy.store._connection(write=True) as db:
         db.execute("DROP TRIGGER community_submit_guard")
         db.execute("DELETE FROM community_names")
         db.execute("INSERT INTO apps VALUES ('new-app','https://github.com/team/demo',?,NULL,10,10)", ("demo" if live else None,))
-        db.execute("INSERT INTO jobs(id,idempotency_key,input,app_id,status,phase,created_at,updated_at) VALUES('new-job','new-key',?,'new-app','failed','complete',20,20)", (json.dumps({"subdomain":"demo"}),))
+        db.execute("INSERT INTO jobs(id,idempotency_key,input,app_id,status,phase,created_at,updated_at) VALUES('new-job','new-key',?,'new-app','succeeded','complete',20,20)", (json.dumps({"subdomain":"demo"}),))
         if released:
             db.execute("INSERT INTO offline_operations(id,idempotency_key,app_id,target_release_id,status,phase,created_at,updated_at) VALUES('off','off-key',?,?,'succeeded','complete',9999999999,9999999999)", (job["app_id"],job["id"]))
     if conflict:
@@ -739,6 +742,82 @@ def test_legacy_name_migration_respects_current_binding_and_completed_offline(de
         migrated = CommunityDeploymentStore(deploy.engine)
         with migrated._connection() as db:
             assert db.execute("SELECT app_id FROM community_names WHERE name='demo'").fetchone()[0] == 'new-app'
+
+
+def test_failed_initial_deployments_release_subdomain_repeatedly_while_online_updates_retain_it(deploy):
+    from app.deployment.store import CommunityDeploymentStore
+
+    # Attempt 1 (new app): fails -> subdomain 'demo' is immediately released.
+    first = deploy.store.enqueue(
+        {"repository": "archive://demo", "subdomain": "demo", "ref": "archive", "expectedCommit": "a" * 64},
+        "try-1",
+        actor=deploy.actor(person(1)),
+    )
+    assert not deploy.name_available(person(1), "demo")
+    terminal_state(deploy, first["id"], status="failed", phase="build")
+    assert deploy.name_available(person(1), "demo")
+    assert deploy.name_available(person(2), "demo")
+
+    # Attempt 2 (new app, same archive://demo scope): succeeds in claiming 'demo', fails again -> released again!
+    second = deploy.store.enqueue(
+        {"repository": "archive://demo", "subdomain": "demo", "ref": "archive", "expectedCommit": "b" * 64},
+        "try-2",
+        actor=deploy.actor(person(1)),
+    )
+    assert second["app_id"] != first["app_id"]
+    assert not deploy.name_available(person(1), "demo")
+    terminal_state(deploy, second["id"], status="failed", phase="health")
+    assert deploy.name_available(person(1), "demo")
+    assert deploy.name_available(person(2), "demo")
+
+    # Startup migration must NOT re-lock failed-only historical attempts (and must prune any stale lock).
+    with deploy.store._connection(write=True) as db:
+        db.execute("INSERT INTO community_names VALUES('demo', ?)", (second["app_id"],))
+    CommunityDeploymentStore(deploy.engine)
+    assert deploy.name_available(person(1), "demo")
+
+    # Attempt 3 (another user or switched Git repository): claims 'demo' and goes online!
+    third = deploy.store.enqueue(
+        {"repository": "https://github.com/team/demo-fixed.git", "subdomain": "demo", "ref": "main"},
+        "try-3",
+        actor=deploy.actor(person(2)),
+    )
+    terminal_state(deploy, third["id"], status="succeeded", phase="complete")
+    with deploy.store._connection(write=True) as db:
+        db.execute(
+            "UPDATE apps SET subdomain='demo', active_release_id=? WHERE id=?",
+            (third["id"], third["app_id"]),
+        )
+    assert not deploy.name_available(person(1), "demo")
+    assert not deploy.name_available(person(2), "demo")
+    assert deploy.name_available(person(2), "demo", third["app_id"])
+
+    # Failed UPDATE on an already-succeeded/online app MUST NOT release 'demo'!
+    failed_update = deploy.store.enqueue(
+        {
+            "repository": "https://github.com/team/demo-fixed.git",
+            "subdomain": "demo",
+            "ref": "main",
+            "appId": third["app_id"],
+        },
+        "try-4-update",
+        actor=deploy.actor(person(2)),
+    )
+    terminal_state(deploy, failed_update["id"], status="failed", phase="build")
+    assert not deploy.name_available(person(1), "demo")
+    assert not deploy.name_available(person(2), "demo")
+    assert deploy.name_available(person(2), "demo", third["app_id"])
+
+    # Once the online app completes offline operation, 'demo' is released immediately at runtime.
+    with deploy.store._connection(write=True) as db:
+        db.execute("UPDATE apps SET subdomain=NULL, active_release_id=NULL WHERE id=?", (third["app_id"],))
+        db.execute(
+            "INSERT INTO offline_operations(id,idempotency_key,app_id,target_release_id,status,phase,created_at,updated_at) "
+            "VALUES('off-demo','off-demo-k',?,?,'succeeded','offline_complete',9999999999,9999999999)",
+            (third["app_id"], third["id"]),
+        )
+    assert deploy.name_available(person(1), "demo")
+    assert deploy.name_available(person(2), "demo")
 
 
 def test_list_jobs_marks_personal_ownership_and_excludes_superseded_app_updates(deploy):

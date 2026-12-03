@@ -1,5 +1,9 @@
+import os
+
 import pytest
 from fastapi.testclient import TestClient
+
+os.environ.setdefault("OWS_COMMUNITY_NEWS_SYNC_ENABLED", "false")
 
 from app.core.config import Settings
 from app.main import create_app

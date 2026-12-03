@@ -230,6 +230,34 @@ class AccessStore:
         if row is None or row['app_id'] != app_id:
             raise denied()
 
+    @staticmethod
+    def _is_abandoned_failed_app(db, prior_app_id):
+        if not prior_app_id:
+            return False
+        app = db.execute(
+            "SELECT subdomain, active_release_id FROM apps WHERE id=?", (prior_app_id,)
+        ).fetchone()
+        if app and (app["subdomain"] is not None or app["active_release_id"] is not None):
+            return False
+        if db.execute(
+            "SELECT 1 FROM reservations r JOIN jobs j ON j.id=r.job_id WHERE j.app_id=? LIMIT 1",
+            (prior_app_id,),
+        ).fetchone():
+            return False
+        rows = db.execute("SELECT status, execution FROM jobs WHERE app_id=?", (prior_app_id,)).fetchall()
+        if not rows:
+            return False
+        for item in rows:
+            if item["status"] not in ("failed", "cancelled"):
+                return False
+            execution = json.loads(item["execution"] or "{}")
+            if any(
+                execution.get(key)
+                for key in ("ports", "storage_volumes", "networks", "port_forwards", "started", "publish_intent")
+            ):
+                return False
+        return True
+
     @classmethod
     def claim_secret_scope(cls, db, settings, actor, app_id, repository, subdomain):
         """Bind a new namespace without adopting somebody else's saved secrets."""
@@ -239,13 +267,27 @@ class AccessStore:
             from .vault_format import require_ready
             require_ready(settings, db)
             return  # Encrypted ownership is app_id; legacy mappings stay unchanged for migration audits.
+        # Metadata only: even an orphaned version/pointer or unsafe existing path
+        # needs an administrator's explicit binding, never automatic adoption.
+        scope = settings.state_dir / 'secrets' / SecretStore._scope_name(repository, subdomain)
+        scope_exists_on_disk = False
+        try:
+            scope.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise denied() from None
+        else:
+            scope_exists_on_disk = True
         row = db.execute("SELECT app_id FROM app_secret_scopes WHERE repository=? AND subdomain=?",
                          (repository, subdomain)).fetchone()
         if row is not None:
-            if row['app_id'] != app_id:
+            if row['app_id'] == app_id:
+                return
+            if scope_exists_on_disk or not cls._is_abandoned_failed_app(db, row['app_id']):
                 raise denied()
-            return
-        # A historical app binding remains authoritative after unbinding its DNS name.
+        # A historical app binding remains authoritative after unbinding its DNS name,
+        # unless the historical app purely failed on initial deployment with zero persisted secrets/data.
         for historical in db.execute('SELECT app_id,input,execution FROM jobs'):
             payload, execution = json.loads(historical['input']), json.loads(historical['execution'])
             cleared = execution.get('data_deleted') is True and isinstance(execution.get('data_reset_operation'), str) \
@@ -254,20 +296,11 @@ class AccessStore:
                 continue
             owner = historical['app_id'] or payload.get('appId')
             if owner != app_id and not (owner is None and actor['is_admin']):
-                raise denied()
-        # Metadata only: even an orphaned version/pointer or unsafe existing path
-        # needs an administrator's explicit binding, never automatic adoption.
-        scope = settings.state_dir / 'secrets' / SecretStore._scope_name(repository, subdomain)
-        try:
-            scope.lstat()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            raise denied() from None
-        else:
-            if not actor['is_admin']:
-                raise denied()
-        db.execute('INSERT INTO app_secret_scopes VALUES (?,?,?,?,?)',
+                if scope_exists_on_disk or not cls._is_abandoned_failed_app(db, owner):
+                    raise denied()
+        if scope_exists_on_disk and not actor['is_admin']:
+            raise denied()
+        db.execute('INSERT OR REPLACE INTO app_secret_scopes VALUES (?,?,?,?,?)',
                    (repository, subdomain, app_id, actor['id'], time.time()))
         cls._audit(db, actor['id'], 'secret_scope_bound', app_id,
                    detail={'repository': repository, 'subdomain': subdomain})

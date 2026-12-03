@@ -103,6 +103,7 @@ export function useDeployment() {
     requestKey = "",
     requestPayload = "",
     disposed = false;
+  let scheduleNameCheck = () => {};
   function stopPolling() {
     pollVersion++;
     clearTimeout(timer);
@@ -131,6 +132,7 @@ export function useDeployment() {
       else {
         const rows = await auth.request("/api/v1/deployment/jobs", { signal });
         if (!disposed && version === pollVersion) history.value = rows;
+        scheduleNameCheck();
       }
     } catch (error) {
       if (disposed || version !== pollVersion || error.name === "AbortError")
@@ -200,10 +202,15 @@ export function useDeployment() {
       : history.value.filter((item) => item.mine !== false),
   );
   const applications = computed(() => {
-    // Keep the newest task per appId, exclude superseded/offline apps, and deduplicate by subdomain.
+    // Keep the newest task per appId, exclude superseded/offline/never-succeeded-failed shells, and deduplicate by subdomain.
     const latestByApp = new Map();
     for (const item of scopedHistory.value) {
-      if (!item.appId || item.appUpdatable === false) continue;
+      if (
+        !item.appId ||
+        item.appUpdatable === false ||
+        (item.everSucceeded === false && item.terminal !== false)
+      )
+        continue;
       if (!latestByApp.has(item.appId)) latestByApp.set(item.appId, item);
     }
     const bySubdomain = new Map();
@@ -260,42 +267,40 @@ export function useDeployment() {
     nameController,
     nameVersion = 0;
   if (getCurrentInstance()) {
-    watch(
-      () => [form.name, form.application],
-      () => {
-        clearTimeout(nameTimer);
-        nameController?.abort();
-        const version = ++nameVersion;
-        nameTaken.value = false;
-        nameFeedback.value = "";
-        if (projectNameError(form.name)) return;
-        nameFeedback.value = "正在检查名称…";
-        nameTimer = setTimeout(async () => {
-          nameController = new AbortController();
-          try {
-            const query = new URLSearchParams({ name: form.name });
-            if (form.application !== "create")
-              query.set("app_id", form.application);
-            const result = await auth.request(
-              `/api/v1/deployment/name-availability?${query}`,
-              { signal: nameController.signal },
-            );
-            if (disposed || version !== nameVersion) return;
-            nameTaken.value = !result.available;
-            nameFeedback.value = result.available
-              ? "名称可用，提交时将再次确认。"
-              : "项目名称已存在，请更换名称或选择已有应用。";
-          } catch (error) {
-            if (
-              !disposed &&
-              version === nameVersion &&
-              error.name !== "AbortError"
-            )
-              nameFeedback.value = "名称检查暂不可用，提交时将再次确认。";
-          }
-        }, 350);
-      },
-    );
+    scheduleNameCheck = () => {
+      clearTimeout(nameTimer);
+      nameController?.abort();
+      const version = ++nameVersion;
+      nameTaken.value = false;
+      nameFeedback.value = "";
+      if (projectNameError(form.name)) return;
+      nameFeedback.value = "正在检查名称…";
+      nameTimer = setTimeout(async () => {
+        nameController = new AbortController();
+        try {
+          const query = new URLSearchParams({ name: form.name });
+          if (form.application !== "create")
+            query.set("app_id", form.application);
+          const result = await auth.request(
+            `/api/v1/deployment/name-availability?${query}`,
+            { signal: nameController.signal },
+          );
+          if (disposed || version !== nameVersion) return;
+          nameTaken.value = !result.available;
+          nameFeedback.value = result.available
+            ? "名称可用，提交时将再次确认。"
+            : "项目名称已存在，请更换名称或选择已有应用。";
+        } catch (error) {
+          if (
+            !disposed &&
+            version === nameVersion &&
+            error.name !== "AbortError"
+          )
+            nameFeedback.value = "名称检查暂不可用，提交时将再次确认。";
+        }
+      }, 350);
+    };
+    watch(() => [form.name, form.application], scheduleNameCheck);
     onBeforeUnmount(() => {
       clearTimeout(nameTimer);
       nameController?.abort();

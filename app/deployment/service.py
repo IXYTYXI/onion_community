@@ -558,6 +558,29 @@ class DeploymentService:
                 )
             }
 
+        latest_app_by_name = {}
+        for app_id in app_ids:
+            app_row = apps_by_id.get(app_id)
+            if not app_row:
+                continue
+            stats = job_stats.get(app_id, {})
+            online = bool(app_row["active_release_id"])
+            last_off = offline_by_app.get(app_id)
+            last_job = stats.get("last_job")
+            taken_offline = (
+                (not online)
+                and (last_off is not None)
+                and (last_job is None or last_off >= last_job)
+            )
+            if taken_offline:
+                continue
+            target_name = app_row["subdomain"] or stats.get("last_subdomain") or ""
+            if not target_name:
+                continue
+            rank = (1 if online else 0, 1 if stats.get("ever_succeeded") else 0, float(last_job or 0), app_id)
+            if target_name not in latest_app_by_name or rank > latest_app_by_name[target_name][0]:
+                latest_app_by_name[target_name] = (rank, app_id)
+
         meta = {}
         for app_id in app_ids:
             app_row = apps_by_id.get(app_id)
@@ -573,7 +596,11 @@ class DeploymentService:
             online = bool(app_row["active_release_id"])
             ever_succeeded = online or bool(stats.get("ever_succeeded"))
             target_name = app_row["subdomain"] or stats.get("last_subdomain") or ""
-            claimed_by = community_names.get(target_name) or live_domain_owner.get(target_name)
+            claimed_by = (
+                community_names.get(target_name)
+                or live_domain_owner.get(target_name)
+                or (latest_app_by_name[target_name][1] if target_name in latest_app_by_name else None)
+            )
             superseded = bool(claimed_by and claimed_by != app_id)
             last_off = offline_by_app.get(app_id)
             last_job = stats.get("last_job")

@@ -25,6 +25,8 @@ class CommunityDeploymentStore(Store):
                 ) THEN RAISE(ABORT,'COMMUNITY_NAME_CONFLICT') END;
                 SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM community_names WHERE app_id=NEW.app_id AND name<>json_extract(NEW.input,'$.subdomain')
+                ) OR EXISTS (
+                    SELECT 1 FROM jobs WHERE app_id=NEW.app_id AND json_extract(input,'$.subdomain')<>json_extract(NEW.input,'$.subdomain')
                 ) THEN RAISE(ABORT,'COMMUNITY_IDENTITY_CONFLICT') END;
                 SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM jobs WHERE app_id=NEW.app_id AND status IN ('queued','running','recovery_required')
@@ -34,15 +36,101 @@ class CommunityDeploymentStore(Store):
                 INSERT INTO community_names(name,app_id) VALUES(json_extract(NEW.input,'$.subdomain'),NEW.app_id)
                     ON CONFLICT(name) DO NOTHING;
             END;
+            DROP TRIGGER IF EXISTS community_release_failed_name;
+            CREATE TRIGGER community_release_failed_name AFTER UPDATE OF status ON jobs
+            WHEN NEW.app_id IS NOT NULL AND NEW.status IN ('failed','cancelled') BEGIN
+                DELETE FROM community_names
+                WHERE app_id = NEW.app_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM apps a
+                      WHERE a.id = NEW.app_id
+                        AND (a.subdomain IS NOT NULL OR a.active_release_id IS NOT NULL)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.app_id = NEW.app_id
+                        AND j.status IN ('queued','running','recovery_required')
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs js
+                      WHERE js.app_id = NEW.app_id
+                        AND js.status = 'succeeded'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM offline_operations o
+                            WHERE o.app_id = NEW.app_id
+                              AND o.status = 'succeeded'
+                              AND o.updated_at >= js.created_at
+                        )
+                  );
+            END;
+            DROP TRIGGER IF EXISTS community_release_offline_name_insert;
+            CREATE TRIGGER community_release_offline_name_insert AFTER INSERT ON offline_operations
+            WHEN NEW.status = 'succeeded' BEGIN
+                DELETE FROM community_names
+                WHERE app_id = NEW.app_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM apps a
+                      WHERE a.id = NEW.app_id
+                        AND (a.subdomain IS NOT NULL OR a.active_release_id IS NOT NULL)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.app_id = NEW.app_id
+                        AND j.status IN ('queued','running','recovery_required')
+                  );
+            END;
+            DROP TRIGGER IF EXISTS community_release_offline_name_update;
+            CREATE TRIGGER community_release_offline_name_update AFTER UPDATE OF status ON offline_operations
+            WHEN NEW.status = 'succeeded' BEGIN
+                DELETE FROM community_names
+                WHERE app_id = NEW.app_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM apps a
+                      WHERE a.id = NEW.app_id
+                        AND (a.subdomain IS NOT NULL OR a.active_release_id IS NOT NULL)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.app_id = NEW.app_id
+                        AND j.status IN ('queued','running','recovery_required')
+                  );
+            END;
             """)
-            # Preserve live bindings and quarantine ambiguous legacy names.
-            # Existing live domain bindings are authoritative. Historical jobs may
-            # include released domains or failed candidates owned by other apps.
+            # Release any stale locks left by applications that never succeeded and have no in-flight work.
+            db.execute("""
+                DELETE FROM community_names
+                WHERE app_id NOT LIKE 'legacy-conflict:%'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM apps a
+                      WHERE a.id = community_names.app_id
+                        AND (a.subdomain IS NOT NULL OR a.active_release_id IS NOT NULL)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.app_id = community_names.app_id
+                        AND j.status IN ('queued','running','recovery_required')
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs js
+                      WHERE js.app_id = community_names.app_id
+                        AND js.status = 'succeeded'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM offline_operations o
+                            WHERE o.app_id = community_names.app_id
+                              AND o.status = 'succeeded'
+                              AND o.updated_at >= js.created_at
+                        )
+                  )
+            """)
+            # Preserve live bindings, active jobs, and unreleased succeeded apps; quarantine ambiguous legacy names.
             live = dict(db.execute("SELECT subdomain,id FROM apps WHERE subdomain IS NOT NULL"))
             candidates = db.execute("""
                 WITH latest AS (
                     SELECT json_extract(input,'$.subdomain') AS name,app_id,MAX(created_at) AS last_job
-                    FROM jobs WHERE app_id IS NOT NULL GROUP BY name,app_id
+                    FROM jobs
+                    WHERE app_id IS NOT NULL
+                      AND status IN ('queued','running','recovery_required','succeeded')
+                    GROUP BY name,app_id
                 )
                 SELECT name,app_id,last_job FROM latest WHERE NOT EXISTS (
                     SELECT 1 FROM offline_operations o WHERE o.app_id=latest.app_id
@@ -52,8 +140,12 @@ class CommunityDeploymentStore(Store):
             for name, app_id, _ in candidates:
                 if name and name not in live:
                     owners[name].add(app_id)
-            # A reserved sentinel denies both new claims and updates by either
-            # historical owner until an operator explicitly resolves the conflict.
+            # Clear stale legacy-conflict sentinels that no longer have conflicting active/succeeded owners.
+            for (conflict_name,) in db.execute(
+                "SELECT name FROM community_names WHERE app_id LIKE 'legacy-conflict:%'"
+            ).fetchall():
+                if conflict_name in live or len(owners.get(conflict_name, ())) < 2:
+                    db.execute("DELETE FROM community_names WHERE name=?", (conflict_name,))
             rows = list(live.items()) + [
                 (name, next(iter(ids)) if len(ids) == 1 else "legacy-conflict:" + name)
                 for name, ids in owners.items()
