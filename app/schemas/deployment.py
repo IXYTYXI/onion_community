@@ -38,6 +38,7 @@ class DeploymentOptions(BaseModel):
     baseDomain: str
     gitHosts: list[str]
     maxAppMemoryMiB: int
+    archiveMaxBytes: int = 10485760
     message: str
 
 
@@ -67,6 +68,8 @@ class DeploymentPreflight(BaseModel):
     subdomain: str
     canPreconfigure: bool
     items: list[DeploymentSecretItem]
+    archiveName: str = ""
+    archiveSize: int = 0
 
 
 class DeploymentSecretValues(InputModel):

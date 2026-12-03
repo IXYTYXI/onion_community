@@ -4,7 +4,7 @@ const states = new Set(["missing", "configured", "unavailable"]);
 export function checkedPreflight(data) {
   if (
     !data ||
-    !/^https:\/\/[^\s]+$/.test(data.repository) ||
+    !/^(?:https:\/\/[^\s]+|archive:\/\/[a-z0-9](?:[a-z0-9-]{0,5}[a-z0-9])?)$/.test(data.repository) ||
     !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(data.commit) ||
     !/^[a-z0-9](?:[a-z0-9-]{0,5}[a-z0-9])?$/.test(data.subdomain) ||
     typeof data.canPreconfigure !== "boolean" ||
@@ -62,6 +62,7 @@ export function continuationRequest(job) {
       repository: job.repository,
       name: job.subdomain,
       ...(job.appId ? { app_id: job.appId } : {}),
+      ...(job.repository?.startsWith("archive://") && job.commit ? { commit: job.commit } : {}),
     },
     key: `configure-${job.id}`,
   };

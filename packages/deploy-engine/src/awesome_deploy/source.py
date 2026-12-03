@@ -209,7 +209,11 @@ class GitSource:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def inspect(self, repository: str, ref: str = "main", *, previous: dict | None = None) -> dict:
-        """Read only the root manifest from an allowlisted pinned Git commit."""
+        """Read only the root manifest from an allowlisted pinned Git commit or stored archive."""
+        from .archive_source import inspect_stored_archive, is_archive_repository
+
+        if is_archive_repository(repository):
+            return inspect_stored_archive(self.settings.state_dir, repository, ref, self.settings, previous=previous)
         repository = validate_repository(repository, self.settings)
         ref = validate_ref(ref)
         with tempfile.TemporaryDirectory(prefix="ows-manifest-") as temporary:
@@ -243,7 +247,11 @@ class GitSource:
             return {"repository": repository, "commit": commit, "manifest": manifest}
 
     def prepare(self, job: dict, checkpoint) -> dict:
+        from .archive_source import is_archive_repository, prepare_stored_archive
+
         inputs = job.get("input", job)
+        if is_archive_repository(inputs.get("repository", "")):
+            return prepare_stored_archive(self.settings.state_dir, job, self.settings, checkpoint)
         repository = validate_repository(inputs["repository"], self.settings)
         ref = validate_ref(inputs["ref"])
         expected_commit = inputs.get("expectedCommit")

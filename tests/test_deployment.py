@@ -837,3 +837,115 @@ def test_git_askpass_helper_is_strictly_scoped_to_internal_gitlab(tmp_path):
     )
     assert gl_pass.returncode == 0
     assert gl_pass.stdout.strip() == "glpat-test-readonly-token"
+
+
+def _make_zip_bytes(files: dict[str, bytes | str]) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path, data in files.items():
+            zf.writestr(path, data.encode("utf-8") if isinstance(data, str) else data)
+    return buf.getvalue()
+
+
+def test_archive_upload_strips_outer_folder_filters_noise_and_prepares_source(deploy, monkeypatch):
+    from awesome_deploy.source import GitSource
+
+    manifest_yaml = (
+        "schemaVersion: 2\n"
+        "app:\n"
+        "  name: Zip Demo\n"
+        "  description: Uploaded via zip\n"
+        "  subdomain: zipapp\n"
+        "services:\n"
+        "  web:\n"
+        "    kind: web\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: Dockerfile\n"
+        "    port: 8080\n"
+        "    healthcheck:\n"
+        "      type: http\n"
+        "      path: /health\n"
+        "    secretRefs:\n"
+        "      OPENAI_API_KEY: MODEL_KEY\n"
+        "routes:\n"
+        "  - path: /\n"
+        "    match: prefix\n"
+        "    service: web\n"
+    )
+    raw_zip = _make_zip_bytes(
+        {
+            "my-project/awesome.yaml": manifest_yaml,
+            "my-project/Dockerfile": "FROM python:3.12-slim\nCMD [\"python\", \"-m\", \"http.server\", \"8080\"]\n",
+            "my-project/.env.example": "OPENAI_API_KEY=\n",
+            "my-project/.DS_Store": b"noise",
+            "__MACOSX/._awesome.yaml": b"appledouble",
+            "my-project/.git/config": "[core]\n",
+        }
+    )
+
+    preflight = deploy.preflight_archive(person(1), raw_zip, filename="my-project.zip")
+    assert preflight["repository"] == "archive://zipapp"
+    assert preflight["subdomain"] == "zipapp"
+    assert len(preflight["commit"]) == 64
+    assert preflight["archiveName"] == "my-project.zip"
+    assert [item["name"] for item in preflight["items"]] == ["MODEL_KEY"]
+
+    deploy.settings.deploy_execution_enabled = True
+    monkeypatch.setattr(deploy, "executor_ready", lambda: True)
+    submitted = deploy.submit(
+        person(1),
+        "archive://zipapp",
+        "zipapp",
+        "zip-submit-1",
+        commit=preflight["commit"],
+        values={},
+    )
+    assert submitted["repository"] == "archive://zipapp"
+    assert submitted["subdomain"] == "zipapp"
+
+    raw_job = deploy.store.get(submitted["id"])
+    checkpoints = []
+    prepared = GitSource(deploy.engine).prepare(raw_job, checkpoints.append)
+    assert prepared["commit"] == preflight["commit"]
+    assert checkpoints == [{"commit": preflight["commit"]}]
+    from pathlib import Path
+
+    exported = Path(prepared["source_dir"])
+    assert (exported / "awesome.yaml").is_file()
+    assert (exported / "Dockerfile").is_file()
+    assert (exported / ".env.example").is_file()
+    assert not (exported / ".git").exists()
+    assert not (exported / ".DS_Store").exists()
+
+
+def test_archive_upload_enforces_10mb_limit_and_blocks_plaintext_env_and_symlinks(deploy):
+    import io
+    import tarfile
+
+    with pytest.raises(DeployError) as oversized:
+        deploy.preflight_archive(person(1), b"x" * (10 * 1024 * 1024 + 1), filename="too-big.zip")
+    assert oversized.value.code == "ARCHIVE_TOO_LARGE"
+
+    env_zip = _make_zip_bytes(
+        {
+            "awesome.yaml": "schemaVersion: 2\napp:\n  name: X\n  description: X\n  subdomain: envbad\nservices: {}\nroutes: []\n",
+            ".env": "SECRET_KEY=leaked\n",
+        }
+    )
+    with pytest.raises(DeployError) as env_err:
+        deploy.preflight_archive(person(1), env_zip, filename="leak.zip")
+    assert env_err.value.code == "UNSAFE_SOURCE"
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        link = tarfile.TarInfo("evil-link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/passwd"
+        tf.addfile(link)
+    with pytest.raises(DeployError) as sym_err:
+        deploy.preflight_archive(person(1), tar_buf.getvalue(), filename="sym.tar.gz")
+    assert sym_err.value.code == "UNSAFE_SOURCE"

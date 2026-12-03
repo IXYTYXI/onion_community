@@ -26,13 +26,19 @@ const {
   secretValues,
   scopeMode,
   hasOtherUsersRecords,
+  archiveFile,
+  sourceModeLocked,
+  setSourceMode,
+  setArchiveFile,
 } = useDeployment();
-const steps = ["选择应用", "连接仓库", "配置运行密钥", "项目名称", "确认部署"];
+const steps = ["选择应用", "代码来源", "配置运行密钥", "项目名称", "确认部署"];
 const stepTitle = ref(null);
 const wizard = ref(null);
 const secretFields = ref(null);
 const pickerWrap = ref(null);
 const pickerSearchInput = ref(null);
+const archiveInput = ref(null);
+const isDraggingArchive = ref(false);
 const dropdownOpen = ref(false);
 const showDraftApps = ref(false);
 const appSearch = ref("");
@@ -66,12 +72,17 @@ const draftApps = computed(() =>
 );
 
 const shortRepository = computed(() => {
+  if (form.sourceMode === "archive") {
+    return archiveFile.value?.name || preflight.value?.archiveName || "";
+  }
   const raw = form.repository.trim();
   if (!raw || errors.value[1]) return "";
   return shortRepoText(raw);
 });
 
 function shortRepoText(url) {
+  if (!url) return "";
+  if (String(url).startsWith("archive://")) return "压缩包部署";
   try {
     const u = new URL(url);
     const slug = u.pathname.replace(/^\/+|\.git$|\/+$/g, "");
@@ -80,6 +91,34 @@ function shortRepoText(url) {
   } catch {
     return url || "";
   }
+}
+
+function formatArchiveSize(bytes) {
+  if (!bytes || typeof bytes !== "number") return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function openArchivePicker() {
+  archiveInput.value?.click();
+}
+
+function onArchiveInputChange(event) {
+  const file = event.target?.files?.[0] || null;
+  if (file) setArchiveFile(file);
+  if (event.target) event.target.value = "";
+}
+
+function onArchiveDrop(event) {
+  isDraggingArchive.value = false;
+  const file = event.dataTransfer?.files?.[0] || null;
+  if (file) setArchiveFile(file);
+}
+
+function clearArchiveFile() {
+  setArchiveFile(null);
+  touched[1] = false;
 }
 
 function toggleDropdown() {
@@ -96,8 +135,10 @@ function toggleDropdown() {
 function chooseApplication(value) {
   form.application = value;
   if (value === "create") {
+    form.sourceMode = "git";
     form.repository = "";
     form.name = "";
+    setArchiveFile(null);
   }
   dropdownOpen.value = false;
 }
@@ -436,7 +477,12 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                   <span class="application-icon"><Icon name="rocket" /></span>
                   <div class="application-note-copy">
                     <strong>更新 {{ selectedApp.subdomain }}.{{ options.baseDomain }}</strong>
-                    <p>将从绑定仓库 <code>{{ shortRepoText(selectedApp.repository) }}</code> 拉取最新 <code>main</code> 分支平滑发布，已保存密钥自动沿用。</p>
+                    <p v-if="selectedApp.repository?.startsWith('archive://')">
+                      下一步上传新版代码压缩包（≤ 10 MB）即可平滑发布更新，已保存密钥自动沿用。
+                    </p>
+                    <p v-else>
+                      将从绑定仓库 <code>{{ shortRepoText(selectedApp.repository) }}</code> 拉取最新 <code>main</code> 分支平滑发布，已保存密钥自动沿用。
+                    </p>
                   </div>
                   <a
                     v-if="selectedApp.url"
@@ -452,34 +498,125 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                   <span class="application-icon"><Icon name="blocks" /></span>
                   <div>
                     <strong>新的开始</strong>
-                    <p>为你的项目创建独立应用与专属访问地址。</p>
+                    <p>支持连接 GitHub / 内网 GitLab 仓库，或直接上传 ≤ 10 MB 的代码压缩包。</p>
                   </div>
                 </div>
               </template>
               <template v-else-if="step === 1">
-                <p class="step-description">连接需要部署的代码仓库。</p>
-                <label for="deploy-repository"
-                  >GitHub / GitLab 仓库地址
-                  <span class="required-star">*</span></label
-                >
-                <div class="deploy-input-wrap">
-                  <Icon name="git-branch" /><input
-                    id="deploy-repository"
-                    v-model="form.repository"
-                    type="url"
-                    required
-                    autocomplete="off"
-                    spellcheck="false"
-                    placeholder="https://gitlab.yc345.tv/group/project.git 或 https://github.com/team/project.git"
-                    :aria-invalid="touched[1] && !!errors[1]"
-                    aria-describedby="repository-help repository-error"
-                    @blur="touched[1] = true"
-                  />
+                <p class="step-description">选择通过 Git 仓库拉取，或直接上传本地代码压缩包。</p>
+                <div class="source-mode-bar">
+                  <div class="source-mode-tabs" role="tablist" aria-label="代码来源方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      :aria-selected="form.sourceMode === 'git'"
+                      :class="{ active: form.sourceMode === 'git' }"
+                      :disabled="sourceModeLocked && form.sourceMode !== 'git'"
+                      @click="setSourceMode('git')"
+                    >
+                      <Icon name="git-branch" />
+                      <span>Git 仓库</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      :aria-selected="form.sourceMode === 'archive'"
+                      :class="{ active: form.sourceMode === 'archive' }"
+                      :disabled="sourceModeLocked && form.sourceMode !== 'archive'"
+                      @click="setSourceMode('archive')"
+                    >
+                      <Icon name="folder" />
+                      <span>上传压缩包</span>
+                      <small class="tab-limit-pill">≤ 10 MB</small>
+                    </button>
+                  </div>
+                  <span v-if="sourceModeLocked" class="source-lock-hint">
+                    更新已有应用沿用创建时的代码来源
+                  </span>
                 </div>
-                <p id="repository-help" class="field-help">
-                  默认部署 <code>main</code> 分支，无需填写版本。同时支持内网
-                  GitLab（<code>gitlab.yc345.tv</code>）与公网 GitHub（<code>github.com</code>）仓库。
-                </p>
+
+                <template v-if="form.sourceMode === 'git'">
+                  <label for="deploy-repository"
+                    >GitHub / GitLab 仓库地址
+                    <span class="required-star">*</span></label
+                  >
+                  <div class="deploy-input-wrap">
+                    <Icon name="git-branch" /><input
+                      id="deploy-repository"
+                      v-model="form.repository"
+                      type="url"
+                      required
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="https://gitlab.yc345.tv/group/project.git 或 https://github.com/team/project.git"
+                      :aria-invalid="touched[1] && !!errors[1]"
+                      aria-describedby="repository-help repository-error"
+                      @blur="touched[1] = true"
+                    />
+                  </div>
+                  <p id="repository-help" class="field-help">
+                    默认部署 <code>main</code> 分支，无需填写版本。同时支持内网
+                    GitLab（<code>gitlab.yc345.tv</code>）与公网 GitHub（<code>github.com</code>）仓库。
+                  </p>
+                </template>
+
+                <template v-else>
+                  <label id="deploy-archive-label">
+                    代码压缩包 <span class="required-star">*</span>
+                  </label>
+                  <input
+                    ref="archiveInput"
+                    type="file"
+                    class="sr-only-file"
+                    accept=".zip,.tar.gz,.tgz,.tar,application/zip,application/gzip,application/x-tar"
+                    aria-labelledby="deploy-archive-label"
+                    @change="onArchiveInputChange"
+                  />
+                  <div
+                    class="archive-dropzone"
+                    :class="{
+                      dragging: isDraggingArchive,
+                      'has-file': !!archiveFile,
+                      invalid: touched[1] && !!errors[1],
+                    }"
+                    role="button"
+                    tabindex="0"
+                    aria-labelledby="deploy-archive-label"
+                    aria-describedby="archive-help repository-error"
+                    @click="openArchivePicker"
+                    @keydown.enter.prevent="openArchivePicker"
+                    @keydown.space.prevent="openArchivePicker"
+                    @dragover.prevent="isDraggingArchive = true"
+                    @dragleave.prevent="isDraggingArchive = false"
+                    @drop.prevent="onArchiveDrop"
+                  >
+                    <template v-if="archiveFile">
+                      <span class="archive-icon archive-icon--ready"><Icon name="badge-check" /></span>
+                      <div class="archive-meta">
+                        <strong>{{ archiveFile.name }}</strong>
+                        <span>{{ formatArchiveSize(archiveFile.size) }} · 点击「下一步」自动解析 awesome.yaml 与运行密钥</span>
+                      </div>
+                      <div class="archive-actions" @click.stop>
+                        <button type="button" class="archive-btn" @click="openArchivePicker">更换</button>
+                        <button type="button" class="archive-btn archive-btn--clear" aria-label="移除压缩包" @click="clearArchiveFile">
+                          <Icon name="x" />
+                        </button>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <span class="archive-icon"><Icon name="folder" /></span>
+                      <div class="archive-meta">
+                        <strong>点击选择文件，或将代码压缩包拖拽到此处</strong>
+                        <span>支持 <code>.zip</code> / <code>.tar.gz</code> · 大小不超过 <strong>10 MB</strong></span>
+                      </div>
+                      <span class="archive-choose-pill">选择压缩包</span>
+                    </template>
+                  </div>
+                  <p id="archive-help" class="field-help">
+                    压缩包内需包含 <code>awesome.yaml</code> 与 <code>Dockerfile</code>（支持自动剥离一层外层文件夹，并自动忽略 <code>.git</code>、<code>__MACOSX</code>）；请勿将明文 <code>.env</code> 或本机 <code>node_modules</code> 打入包中。
+                  </p>
+                </template>
+
                 <p id="repository-error" class="field-error" role="alert">
                   {{ touched[1] ? errors[1] : "" }}
                 </p>
@@ -565,12 +702,20 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                     </dd>
                   </div>
                   <div>
-                    <dt>代码仓库</dt>
-                    <dd>{{ form.repository.trim() }}</dd>
+                    <dt>{{ form.sourceMode === "archive" ? "代码包" : "代码仓库" }}</dt>
+                    <dd>
+                      {{
+                        form.sourceMode === "archive"
+                          ? `${archiveFile?.name || preflight?.archiveName || "已上传压缩包"}${archiveFile?.size ? `（${formatArchiveSize(archiveFile.size)}）` : ""}`
+                          : form.repository.trim()
+                      }}
+                    </dd>
                   </div>
                   <div>
-                    <dt>部署分支</dt>
-                    <dd><code>main · {{ preflight?.commit?.slice(0, 8) }}</code></dd>
+                    <dt>{{ form.sourceMode === "archive" ? "包校验摘要" : "部署分支" }}</dt>
+                    <dd>
+                      <code>{{ form.sourceMode === "archive" ? `SHA-256 · ${preflight?.commit?.slice(0, 12)}` : `main · ${preflight?.commit?.slice(0, 8)}` }}</code>
+                    </dd>
                   </div>
                   <div>
                     <dt>运行密钥</dt>
@@ -592,7 +737,13 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                   </div>
                 </div>
                 <p class="preview-mode">
-                  <Icon name="info" />{{ options.executionEnabled ? "提交后将自动拉取 main 分支，校验配置并开始部署。" : "部署环境暂不可用，请稍后再试。" }}
+                  <Icon name="info" />{{
+                    options.executionEnabled
+                      ? form.sourceMode === "archive"
+                        ? "提交后将使用已校验的代码压缩包构建镜像并自动发布上线。"
+                        : "提交后将自动拉取 main 分支，校验配置并开始部署。"
+                      : "部署环境暂不可用，请稍后再试。"
+                  }}
                 </p>
               </template>
             </div>
@@ -616,7 +767,15 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
               "
             >
               <Icon v-if="step === 4" name="rocket" />{{
-                busy ? (step === 1 ? "正在检查仓库…" : "正在提交…") : step === 4 ? "开始部署" : "下一步"
+                busy
+                  ? step === 1
+                    ? form.sourceMode === "archive"
+                      ? "正在上传校验…"
+                      : "正在检查仓库…"
+                    : "正在提交…"
+                  : step === 4
+                    ? "开始部署"
+                    : "下一步"
               }}<TripleArrow v-if="step < 4" compact />
             </button>
           </div>
@@ -660,13 +819,13 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
               <dd>{{ form.application === "create" ? "新应用" : "更新已有应用" }}</dd>
             </div>
             <div>
-              <dt><Icon name="git-branch" />部署分支</dt>
-              <dd>main</dd>
+              <dt><Icon name="git-branch" />{{ form.sourceMode === "archive" ? "交付方式" : "部署分支" }}</dt>
+              <dd>{{ form.sourceMode === "archive" ? "压缩包 (≤10MB)" : "main" }}</dd>
             </div>
             <div>
-              <dt><Icon name="folder" />代码仓库</dt>
-              <dd class="blueprint-repo-dd" :title="form.repository || undefined">
-                {{ shortRepository || "待填写" }}
+              <dt><Icon name="folder" />{{ form.sourceMode === "archive" ? "代码压缩包" : "代码仓库" }}</dt>
+              <dd class="blueprint-repo-dd" :title="shortRepository || form.repository || undefined">
+                {{ shortRepository || "待选择" }}
               </dd>
             </div>
           </dl>
@@ -1831,6 +1990,191 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
 </style>
 
 <style scoped>
+.source-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.source-mode-tabs {
+  display: inline-flex;
+  padding: 4px;
+  border-radius: 13px;
+  background: #edf3fb;
+  border: 1px solid #d9e5f5;
+  gap: 4px;
+}
+.source-mode-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #546e8d;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+.source-mode-tabs button .ui-icon {
+  width: 16px;
+  height: 16px;
+}
+.source-mode-tabs button.active {
+  background: #ffffff;
+  color: #1956c4;
+  box-shadow: 0 2px 8px #1d478217;
+}
+.source-mode-tabs button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tab-limit-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e1edff;
+  color: #1e5fd0;
+  font-size: 11px;
+  font-weight: 650;
+}
+.source-lock-hint {
+  font-size: 12px;
+  color: #7b8fa8;
+}
+.sr-only-file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.archive-dropzone {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 8px;
+  padding: 20px 22px;
+  border: 1.5px dashed #aec7e8;
+  border-radius: 16px;
+  background: linear-gradient(180deg, #f9fcff, #f2f7ff);
+  cursor: pointer;
+  transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+}
+.archive-dropzone:hover,
+.archive-dropzone.dragging {
+  border-color: #2f76ea;
+  background: #eef5ff;
+  box-shadow: 0 6px 20px -12px #2468da40;
+}
+.archive-dropzone:focus-visible {
+  outline: 3px solid #2b72dc;
+  outline-offset: 2px;
+}
+.archive-dropzone.has-file {
+  border-style: solid;
+  border-color: #9ec2f2;
+  background: #ffffff;
+}
+.archive-dropzone.invalid {
+  border-color: #d66853;
+  background: #fff8f6;
+}
+.archive-icon {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: #e4effe;
+  color: #2162d4;
+}
+.archive-icon--ready {
+  background: #e1f6ec;
+  color: #177857;
+}
+.archive-icon .ui-icon {
+  width: 22px;
+  height: 22px;
+}
+.archive-meta {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.archive-meta strong {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: #1a365d;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.archive-meta span {
+  font-size: 12.5px;
+  color: #6b829e;
+  line-height: 1.5;
+}
+.archive-choose-pill {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #c3d7f2;
+  color: #1f5cc9;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 2px 6px #1e4b850d;
+}
+.archive-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.archive-btn {
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid #cbddf4;
+  background: #f7faff;
+  color: #245ec7;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.archive-btn:hover {
+  background: #eaf2ff;
+}
+.archive-btn--clear {
+  padding: 6px;
+  color: #6d829d;
+  display: grid;
+  place-items: center;
+}
+.archive-btn--clear .ui-icon {
+  width: 15px;
+  height: 15px;
+}
+@media (max-width: 600px) {
+  .archive-dropzone {
+    flex-wrap: wrap;
+    padding: 16px;
+  }
+  .archive-choose-pill {
+    width: 100%;
+    text-align: center;
+  }
+}
+
 .next-step:disabled {
   opacity: 0.5;
   cursor: not-allowed;

@@ -18,8 +18,17 @@ VERSIONED_SKILL_POSTER = re.compile(r"^/assets/ows-skill-cli-poster-[A-Za-z0-9_-
 class RequestMiddleware:
     """Pure ASGI middleware: bounded JSON bodies, tracing and safe error boundary."""
 
-    def __init__(self, app: ASGIApp, max_body_bytes: int, allowed_hosts: list[str]):
-        self.app, self.max_body_bytes, self.allowed_hosts = app, max_body_bytes, allowed_hosts
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_body_bytes: int,
+        allowed_hosts: list[str],
+        archive_max_body_bytes: int = 10485760,
+    ):
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+        self.allowed_hosts = allowed_hosts
+        self.archive_max_body_bytes = archive_max_body_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] != "http":
@@ -59,6 +68,11 @@ class RequestMiddleware:
             if host not in self.allowed_hosts:
                 await reject(ErrorCode.INVALID_HOST)
                 return
+            body_limit = (
+                self.archive_max_body_bytes
+                if scope["method"] == "POST" and scope["path"] == "/api/v1/deployment/archive"
+                else self.max_body_bytes
+            )
             length = headers.get("content-length")
             if length is not None:
                 try:
@@ -68,7 +82,7 @@ class RequestMiddleware:
                 except ValueError:
                     await reject(ErrorCode.INVALID_CONTENT_LENGTH)
                     return
-                if declared > self.max_body_bytes:
+                if declared > body_limit:
                     await reject(ErrorCode.PAYLOAD_TOO_LARGE)
                     return
             # Enforce the limit for chunked bodies too; no dependency on Content-Length.
@@ -80,7 +94,7 @@ class RequestMiddleware:
                     return
                 chunk = message.get("body", b"")
                 size += len(chunk)
-                if size > self.max_body_bytes:
+                if size > body_limit:
                     await reject(ErrorCode.PAYLOAD_TOO_LARGE)
                     return
                 chunks.append(chunk)

@@ -318,3 +318,74 @@ test("repository allowlist accepts both GitHub and internal GitLab while rejecti
   w.form.repository = "https://unknown.example.com/team/repo.git";
   assert.match(w.errors.value[1], /gitlab\.yc345\.tv/);
 });
+
+test("archive mode enforces 10 MB limit, uploads binary archive, and submits pinned digest", async () => {
+  const { MAX_ARCHIVE_BYTES, archiveFileError } = await import("../src/composables/useDeployment.js");
+  assert.equal(MAX_ARCHIVE_BYTES, 10 * 1024 * 1024);
+  assert.ok(archiveFileError(null));
+  assert.ok(archiveFileError({ name: "empty.zip", size: 0 }));
+  assert.ok(archiveFileError({ name: "huge.zip", size: MAX_ARCHIVE_BYTES + 1 }));
+  assert.ok(archiveFileError({ name: "bad.rar", size: 1024 }));
+  assert.equal(archiveFileError({ name: "demo.zip", size: MAX_ARCHIVE_BYTES }), "");
+  assert.equal(archiveFileError({ name: "demo.tar.gz", size: 2048 }), "");
+
+  const { auth } = await import("../src/services/auth.js");
+  const previous = auth.request;
+  const calls = [];
+  const digest = "b".repeat(64);
+  auth.request = async (path, opts = {}) => {
+    calls.push([path, opts]);
+    if (path.startsWith("/api/v1/deployment/archive?")) {
+      return {
+        repository: "archive://zipdemo",
+        commit: digest,
+        subdomain: "zipdemo",
+        canPreconfigure: true,
+        items: [],
+        archiveName: "zipdemo.zip",
+        archiveSize: 4096,
+      };
+    }
+    if (path === "/api/v1/deployment/jobs" && (!opts.method || opts.method === "GET")) {
+      return [];
+    }
+    if (path.startsWith("/api/v1/deployment/jobs")) {
+      return {
+        id: "job-zip-1",
+        appId: "app-zip-1",
+        status: "succeeded",
+        phase: "complete",
+        terminal: true,
+        repository: "archive://zipdemo",
+        subdomain: "zipdemo",
+        commit: digest,
+        updatedAt: 1000,
+      };
+    }
+    return [];
+  };
+  try {
+    const w = useDeployment();
+    w.options.value = {
+      executionEnabled: true,
+      baseDomain: "awesome.guanghexinzhi.cn",
+      gitHosts: ["github.com", "gitlab.yc345.tv"],
+      archiveMaxBytes: MAX_ARCHIVE_BYTES,
+    };
+    await w.next(); // step 0 -> 1
+    w.setSourceMode("archive");
+    w.setArchiveFile({ name: "zipdemo.zip", size: 4096, lastModified: 12345 });
+    await w.next(); // uploads archive & skips step 2 -> step 3
+    assert.equal(w.step.value, 3);
+    assert.equal(w.form.name, "zipdemo");
+    assert.equal(w.form.repository, "archive://zipdemo");
+    await w.next(); // step 3 -> 4
+    await w.submit();
+    const submitBody = JSON.parse(calls.find(([p]) => p === "/api/v1/deployment/jobs")[1].body);
+    assert.equal(submitBody.repository, "archive://zipdemo");
+    assert.equal(submitBody.commit, digest);
+    assert.equal(submitBody.name, "zipdemo");
+  } finally {
+    auth.request = previous;
+  }
+});

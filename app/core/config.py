@@ -99,6 +99,7 @@ class Settings(BaseSettings):
     deploy_jobs_table_id: str = ""
     deploy_git_hosts_extra: list[str] = ["gitlab.yc345.tv"]
     deploy_git_no_proxy_hosts: list[str] = ["gitlab.yc345.tv"]
+    deploy_archive_max_bytes: int = Field(default=10485760, ge=1048576, le=52428800)
 
     @property
     def feishu_redirect_uri(self) -> str:

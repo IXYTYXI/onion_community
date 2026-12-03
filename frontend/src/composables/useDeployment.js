@@ -10,6 +10,28 @@ import {
   getCurrentInstance,
 } from "vue";
 
+export const MAX_ARCHIVE_BYTES = 10 * 1024 * 1024;
+
+export function archiveFileError(file, maxBytes = MAX_ARCHIVE_BYTES) {
+  if (!file) return "请选择 .zip 或 .tar.gz 代码压缩包。";
+  if (typeof file.size !== "number" || file.size <= 0)
+    return "压缩包文件为空，请重新选择。";
+  if (file.size > maxBytes) {
+    const limitMb = Math.round(maxBytes / (1024 * 1024));
+    const currentMb = (file.size / (1024 * 1024)).toFixed(1);
+    return `代码压缩包大小不能超过 ${limitMb} MB（当前 ${currentMb} MB）。`;
+  }
+  const name = String(file.name || "").trim();
+  if (!/\.(zip|tar\.gz|tgz|tar)$/i.test(name)) {
+    return "请上传 .zip、.tar.gz 或 .tgz 格式的代码压缩包。";
+  }
+  return "";
+}
+
+function fileFingerprint(file) {
+  return file ? `${file.name}:${file.size}:${file.lastModified || 0}` : "";
+}
+
 export function projectNameError(value) {
   if (!value) return "请填写项目名称。";
   if (
@@ -67,6 +89,7 @@ export function useDeployment() {
     executionEnabled: false,
     baseDomain: "awesome.guanghexinzhi.cn",
     gitHosts: ["github.com", "gitlab.com", "gitlab.yc345.tv"],
+    archiveMaxBytes: MAX_ARCHIVE_BYTES,
   });
   let timer,
     controller,
@@ -74,6 +97,8 @@ export function useDeployment() {
     preflightVersion = 0,
     inspectedInput = "",
     inspectedApplication = "",
+    inspectedMode = "git",
+    inspectedArchiveToken = "",
     pollVersion = 0,
     requestKey = "",
     requestPayload = "",
@@ -139,7 +164,32 @@ export function useDeployment() {
       for (const name of Object.keys(secretValues)) delete secretValues[name];
     });
   }
-  const form = reactive({ application: "create", repository: "", name: "" });
+  const form = reactive({
+    application: "create",
+    sourceMode: "git",
+    repository: "",
+    name: "",
+  });
+  const archiveFile = ref(null);
+  const sourceModeLocked = computed(() => form.application !== "create");
+  function setSourceMode(mode) {
+    if (sourceModeLocked.value) return;
+    const target = mode === "archive" ? "archive" : "git";
+    if (form.sourceMode === target) return;
+    form.sourceMode = target;
+    preflight.value = null;
+    touched[1] = false;
+    notice.value = "";
+    if (target === "git" && form.repository.startsWith("archive://")) {
+      form.repository = "";
+    }
+  }
+  function setArchiveFile(file) {
+    archiveFile.value = file || null;
+    touched[1] = Boolean(file);
+    preflight.value = null;
+    notice.value = "";
+  }
   const scopeMode = ref("mine");
   const hasOtherUsersRecords = computed(() =>
     history.value.some((item) => item.mine === false),
@@ -183,17 +233,24 @@ export function useDeployment() {
       !applications.value.some((item) => item.appId === form.application)
     ) {
       form.application = "create";
+      form.sourceMode = "git";
       form.repository = "";
       form.name = "";
+      archiveFile.value = null;
     }
   });
   watch(
     () => form.application,
     (id) => {
       const app = applications.value.find((item) => item.appId === id);
+      preflight.value = null;
+      touched[1] = false;
       if (app) {
+        const isArchive = String(app.repository || "").startsWith("archive://");
+        form.sourceMode = isArchive ? "archive" : "git";
         form.repository = app.repository;
         form.name = app.subdomain;
+        archiveFile.value = null;
       }
     },
   );
@@ -251,8 +308,10 @@ export function useDeployment() {
     applications.value.some((item) => item.appId === form.application)
       ? ""
       : "请选择有效应用。",
-    repositoryError(form.repository, options.value.gitHosts),
-    !preflight.value ? "请先检查仓库配置。" :
+    form.sourceMode === "archive"
+      ? archiveFileError(archiveFile.value, options.value.archiveMaxBytes || MAX_ARCHIVE_BYTES)
+      : repositoryError(form.repository, options.value.gitHosts),
+    !preflight.value ? "请先检查代码配置。" :
       preflight.value.canPreconfigure
         ? (preflight.value.items.find((item) => item.state === "unavailable")
             ? "部分密钥需要管理员恢复。" :
@@ -274,8 +333,55 @@ export function useDeployment() {
       const version = ++preflightVersion;
       preflightController?.abort();
       preflightController = new AbortController();
-      const input = form.repository.trim();
       const application = form.application;
+      const mode = form.sourceMode;
+      if (mode === "archive") {
+        const file = archiveFile.value;
+        const token = fileFingerprint(file);
+        const query = new URLSearchParams({ filename: file.name || "archive.zip" });
+        if (application !== "create") query.set("app_id", application);
+        busy.value = true;
+        notice.value = "正在上传并校验压缩包配置…";
+        try {
+          const result = checkedPreflight(
+            await auth.request(`/api/v1/deployment/archive?${query}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/octet-stream" },
+              body: file,
+              signal: preflightController.signal,
+            }),
+          );
+          if (
+            disposed ||
+            version !== preflightVersion ||
+            form.sourceMode !== "archive" ||
+            fileFingerprint(archiveFile.value) !== token ||
+            application !== form.application
+          )
+            return;
+          preflight.value = result;
+          form.repository = result.repository;
+          inspectedInput = result.repository;
+          inspectedApplication = application;
+          inspectedMode = "archive";
+          inspectedArchiveToken = token;
+          for (const name of Object.keys(secretValues)) delete secretValues[name];
+          form.name = result.subdomain;
+          const needsInput = result.items.some(
+            (item) =>
+              item.state === "unavailable" || (item.state === "missing" && !item.managed),
+          );
+          step.value = needsInput ? 2 : 3;
+          notice.value = result.items.length ? "" : "压缩包无需配置密钥，已跳过该步骤。";
+        } catch (error) {
+          if (!disposed && version === preflightVersion && error.name !== "AbortError")
+            notice.value = error.message || "无法解析代码压缩包，请重试。";
+        } finally {
+          if (!disposed && version === preflightVersion) busy.value = false;
+        }
+        return;
+      }
+      const input = form.repository.trim();
       busy.value = true;
       notice.value = "正在读取仓库配置…";
       try {
@@ -285,11 +391,14 @@ export function useDeployment() {
             ...(application === "create" ? {} : { app_id: application }) }),
           signal: preflightController.signal,
         }));
-        if (disposed || version !== preflightVersion || input !== form.repository.trim()
+        if (disposed || version !== preflightVersion || form.sourceMode !== "git"
+            || input !== form.repository.trim()
             || application !== form.application) return;
         preflight.value = result;
         inspectedInput = input;
         inspectedApplication = application;
+        inspectedMode = "git";
+        inspectedArchiveToken = "";
         for (const name of Object.keys(secretValues)) delete secretValues[name];
         form.name = result.subdomain;
         const needsInput = result.items.some((item) => item.state === "unavailable" ||
@@ -342,10 +451,17 @@ export function useDeployment() {
       notice.value = "部署执行环境待配置，暂未发起部署。";
       return;
     }
-    if (!preflight.value || inspectedInput !== form.repository.trim() ||
-        inspectedApplication !== form.application) {
+    const sourceChanged =
+      !preflight.value ||
+      inspectedApplication !== form.application ||
+      inspectedMode !== form.sourceMode ||
+      (form.sourceMode === "archive"
+        ? fileFingerprint(archiveFile.value) !== inspectedArchiveToken ||
+          inspectedInput !== form.repository.trim()
+        : inspectedInput !== form.repository.trim());
+    if (sourceChanged) {
       step.value = 1;
-      notice.value = "仓库或应用已变化，请重新检查配置。";
+      notice.value = "代码来源或应用已变化，请重新检查配置。";
       return;
     }
     const values = Object.fromEntries(preflight.value.items
@@ -406,5 +522,9 @@ export function useDeployment() {
     scopeMode,
     hasOtherUsersRecords,
     scopedHistory,
+    archiveFile,
+    sourceModeLocked,
+    setSourceMode,
+    setArchiveFile,
   };
 }

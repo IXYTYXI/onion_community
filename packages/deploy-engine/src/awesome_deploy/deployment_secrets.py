@@ -39,8 +39,14 @@ class DeploymentSecrets:
     def _requirements(self, job):
         """Only a validated, durably pinned source snapshot may supply reference names."""
         try:
+            from .archive_source import is_archive_repository, validate_archive_repository
+
             payload, snapshot, execution = job["input"], job["snapshot"], job["execution"]
-            repository = validate_repository(payload["repository"], self.settings)
+            repository = (
+                validate_archive_repository(payload["repository"])
+                if is_archive_repository(payload["repository"])
+                else validate_repository(payload["repository"], self.settings)
+            )
             validate_ref(payload["ref"])
             if repository != payload["repository"] or snapshot["repository"] != repository:
                 raise ValueError("repository identity")

@@ -76,6 +76,7 @@ async def options(request: Request, user: CurrentUser):
             "baseDomain": s.engine.base_domain,
             "gitHosts": s.engine.git_hosts,
             "maxAppMemoryMiB": s.engine.max_app_memory_mib,
+            "archiveMaxBytes": s.settings.deploy_archive_max_bytes,
             "message": "" if ready else "部署执行环境待配置，暂未开放提交。",
         },
     )
@@ -97,6 +98,24 @@ async def name_availability(
 @router.post("/preflight", response_model=Envelope[DeploymentPreflight])
 async def preflight(body: Preflight, request: Request, user: CurrentUser):
     result = await asyncio.to_thread(service(request).preflight, user, body.repository, body.app_id)
+    return success(request, result)
+
+
+@router.post("/archive", response_model=Envelope[DeploymentPreflight])
+async def upload_archive(
+    request: Request,
+    user: CurrentUser,
+    filename: str = Query(default="archive.zip", max_length=200),
+    app_id: str | None = Query(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$"),
+):
+    raw_bytes = await request.body()
+    result = await asyncio.to_thread(
+        service(request).preflight_archive,
+        user,
+        raw_bytes,
+        filename,
+        app_id,
+    )
     return success(request, result)
 
 

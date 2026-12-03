@@ -6,6 +6,12 @@ from dataclasses import replace
 from awesome_deploy.access import AccessStore
 from awesome_deploy.cli import load_settings
 from awesome_deploy.config import Settings as EngineSettings
+from awesome_deploy.archive_source import (
+    is_archive_repository,
+    normalize_uploaded_archive,
+    store_normalized_archive,
+    validate_archive_repository,
+)
 from awesome_deploy.deployment_secrets import DeploymentSecrets
 from awesome_deploy.errors import DeployError
 from awesome_deploy.identity import IdentityStore
@@ -109,6 +115,14 @@ class DeploymentService:
             CREATE TABLE IF NOT EXISTS community_sync_records (
               kind TEXT NOT NULL, entity_id TEXT NOT NULL, table_id TEXT NOT NULL, record_id TEXT NOT NULL,
               PRIMARY KEY(kind,entity_id,table_id));
+            CREATE TABLE IF NOT EXISTS community_archives (
+              sha256 TEXT PRIMARY KEY,
+              subdomain TEXT NOT NULL,
+              filename TEXT NOT NULL,
+              size_bytes INTEGER NOT NULL,
+              uploader_id TEXT NOT NULL,
+              created_at REAL NOT NULL
+            );
             """)
             for table, kind in [("jobs", "job"), ("apps", "app")]:
                 for event in ["INSERT", "UPDATE"]:
@@ -201,25 +215,7 @@ class DeploymentService:
         owner = row[0] if row else legacy[0] if legacy else None
         return owner is None or owner == app_id
 
-    def preflight(self, user, repository, app_id=None):
-        actor = self.actor(user)
-        if not actor["can_deploy"]:
-            raise DeployError("ACCESS_DENIED", "当前用户没有部署权限。")
-        repository = validate_repository(repository, self.engine)
-        previous = None
-        if app_id:
-            self.access.require_app(actor, app_id, "deploy")
-            with self.store._connection() as db:
-                app = db.execute("SELECT repository,subdomain FROM apps WHERE id=?", (app_id,)).fetchone()
-            if not app or app["repository"] != repository:
-                raise DeployError("APP_IDENTITY_CONFLICT", "所选应用与仓库不匹配。")
-            release = self.store.active_release(app_id)
-            previous = (release.get("snapshot") or {}).get("manifest") if release else None
-        inspected = GitSource(self.engine).inspect(repository, previous=previous)
-        manifest = inspected["manifest"]
-        subdomain = manifest["app"]["subdomain"]
-        if app_id and app["subdomain"] is not None and app["subdomain"] != subdomain:
-            raise DeployError("APP_IDENTITY_CONFLICT", "所选应用与 awesome.yaml 的项目名称不一致。")
+    def _secret_items(self, manifest, repository, subdomain, app_id=None):
         uses = {}
         for service, definition in sorted(manifest["services"].items()):
             for variable, name in sorted(definition.get("secretRefs", {}).items()):
@@ -246,8 +242,136 @@ class DeploymentService:
             else:
                 state = record["state"] if record else "missing"
             items.append({"name": name, "uses": locations, "state": state, "managed": managed})
-        return {"repository": repository, "commit": inspected["commit"], "subdomain": subdomain,
-                "canPreconfigure": self.engine.secret_backend == "encrypted", "items": items}
+        return items
+
+    def _cleanup_stale_archives(self, max_age_seconds: float = 86400.0):
+        cutoff = time.time() - max_age_seconds
+        archives_dir = self.engine.state_dir.resolve() / "archives"
+        with self.store._connection(write=True) as db:
+            stale = [
+                r["sha256"]
+                for r in db.execute(
+                    """SELECT a.sha256 FROM community_archives a
+                       WHERE a.created_at < ?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM jobs j
+                             WHERE json_extract(j.input, '$.expectedCommit') = a.sha256
+                                OR json_extract(j.snapshot, '$.commit') = a.sha256
+                         )""",
+                    (cutoff,),
+                ).fetchall()
+            ]
+            for sha in stale:
+                db.execute("DELETE FROM community_archives WHERE sha256=?", (sha,))
+        for sha in stale:
+            candidate = archives_dir / f"{sha}.tar.gz"
+            if candidate.is_file() and not candidate.is_symlink():
+                candidate.unlink(missing_ok=True)
+
+    def preflight_archive(self, user, raw_bytes: bytes, filename: str = "", app_id: str | None = None):
+        actor = self.actor(user)
+        if not actor["can_deploy"]:
+            raise DeployError("ACCESS_DENIED", "当前用户没有部署权限。")
+        previous = None
+        app = None
+        if app_id:
+            self.access.require_app(actor, app_id, "deploy")
+            with self.store._connection() as db:
+                app = db.execute("SELECT repository,subdomain FROM apps WHERE id=?", (app_id,)).fetchone()
+            if not app:
+                raise DeployError("NOT_FOUND", "所选应用不存在。")
+            if not is_archive_repository(app["repository"]):
+                raise DeployError(
+                    "APP_IDENTITY_CONFLICT",
+                    "该应用最初通过 Git 仓库创建，请切换到「Git 仓库」更新，或选择「创建新应用」上传压缩包。",
+                )
+            release = self.store.active_release(app_id)
+            previous = (release.get("snapshot") or {}).get("manifest") if release else None
+
+        normalized = normalize_uploaded_archive(
+            raw_bytes,
+            self.engine,
+            previous=previous,
+            max_upload_bytes=self.settings.deploy_archive_max_bytes,
+        )
+        repository = normalized["repository"]
+        commit = normalized["commit"]
+        subdomain = normalized["subdomain"]
+        manifest = normalized["manifest"]
+
+        if app_id and (app["repository"] != repository or (app["subdomain"] is not None and app["subdomain"] != subdomain)):
+            raise DeployError("APP_IDENTITY_CONFLICT", "所选应用与压缩包 awesome.yaml 的项目名称不一致。")
+
+        safe_name = re.sub(r"[^A-Za-z0-9._\u4e00-\u9fff-]", "_", (filename or "archive.zip").strip())[:120] or "archive.zip"
+        store_normalized_archive(self.engine.state_dir, commit, normalized["archive_bytes"])
+        with self.store._connection(write=True) as db:
+            db.execute(
+                """INSERT INTO community_archives(sha256, subdomain, filename, size_bytes, uploader_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(sha256) DO UPDATE SET
+                     filename=excluded.filename,
+                     size_bytes=excluded.size_bytes,
+                     uploader_id=excluded.uploader_id,
+                     created_at=excluded.created_at""",
+                (commit, subdomain, safe_name, len(raw_bytes), actor["id"], time.time()),
+            )
+        self._cleanup_stale_archives()
+        items = self._secret_items(manifest, repository, subdomain, app_id)
+        return {
+            "repository": repository,
+            "commit": commit,
+            "subdomain": subdomain,
+            "canPreconfigure": self.engine.secret_backend == "encrypted",
+            "items": items,
+            "archiveName": safe_name,
+            "archiveSize": len(raw_bytes),
+        }
+
+    def preflight(self, user, repository, app_id=None, *, commit=None):
+        actor = self.actor(user)
+        if not actor["can_deploy"]:
+            raise DeployError("ACCESS_DENIED", "当前用户没有部署权限。")
+        archive_mode = is_archive_repository(repository)
+        repository = (
+            validate_archive_repository(repository)
+            if archive_mode
+            else validate_repository(repository, self.engine)
+        )
+        previous = None
+        if app_id:
+            self.access.require_app(actor, app_id, "deploy")
+            with self.store._connection() as db:
+                app = db.execute("SELECT repository,subdomain FROM apps WHERE id=?", (app_id,)).fetchone()
+            if not app or app["repository"] != repository:
+                raise DeployError("APP_IDENTITY_CONFLICT", "所选应用与代码来源不匹配。")
+            release = self.store.active_release(app_id)
+            previous = (release.get("snapshot") or {}).get("manifest") if release else None
+        if archive_mode:
+            if not commit or not re.fullmatch(r"[0-9a-f]{64}", commit):
+                raise DeployError("INVALID_REQUEST", "请先上传代码压缩包完成配置检查。")
+            with self.store._connection() as db:
+                meta = db.execute(
+                    "SELECT subdomain, uploader_id, filename, size_bytes FROM community_archives WHERE sha256=?",
+                    (commit,),
+                ).fetchone()
+            if not meta or (meta["uploader_id"] != actor["id"] and not actor.get("is_admin")):
+                raise DeployError("ARCHIVE_NOT_FOUND", "未找到当前账号上传的该压缩包记录，请重新上传。")
+            inspected = GitSource(self.engine).inspect(repository, ref=commit, previous=previous)
+        else:
+            inspected = GitSource(self.engine).inspect(repository, previous=previous)
+        manifest = inspected["manifest"]
+        subdomain = manifest["app"]["subdomain"]
+        if app_id and app["subdomain"] is not None and app["subdomain"] != subdomain:
+            raise DeployError("APP_IDENTITY_CONFLICT", "所选应用与 awesome.yaml 的项目名称不一致。")
+        items = self._secret_items(manifest, repository, subdomain, app_id)
+        return {
+            "repository": repository,
+            "commit": inspected["commit"],
+            "subdomain": subdomain,
+            "canPreconfigure": self.engine.secret_backend == "encrypted",
+            "items": items,
+            **({"archiveName": meta["filename"], "archiveSize": meta["size_bytes"]} if archive_mode else {}),
+        }
 
     def _save_preflight_values(self, db, app_id, actor, items, values):
         """Create only missing encrypted values inside the job admission transaction."""
@@ -294,17 +418,31 @@ class DeploymentService:
         self.validate_name(name)
         if values is not None and not isinstance(values, dict):
             raise DeployError("INVALID_REQUEST", "密钥配置格式不正确。")
-        if commit is None and values:
-            raise DeployError("INVALID_REQUEST", "请先检查仓库配置。")
-        if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)):
-            raise DeployError("INVALID_REQUEST", "仓库版本不正确，请重新检查。")
-        payload = {
-            "repository": validate_repository(repository, self.engine),
-            "subdomain": name,
-            "ref": "main",
-        }
-        if commit is not None:
-            payload["expectedCommit"] = commit
+        archive_mode = is_archive_repository(repository)
+        if archive_mode:
+            canonical_repo = validate_archive_repository(repository)
+            if canonical_repo != f"archive://{name}":
+                raise DeployError("SUBDOMAIN_MISMATCH", "项目名称必须与压缩包内 awesome.yaml 的 app.subdomain 一致。")
+            if not commit or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{64}", commit):
+                raise DeployError("INVALID_REQUEST", "请先上传代码压缩包完成配置检查。")
+            payload = {
+                "repository": canonical_repo,
+                "subdomain": name,
+                "ref": "archive",
+                "expectedCommit": commit,
+            }
+        else:
+            if commit is None and values:
+                raise DeployError("INVALID_REQUEST", "请先检查仓库配置。")
+            if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)):
+                raise DeployError("INVALID_REQUEST", "仓库版本不正确，请重新检查。")
+            payload = {
+                "repository": validate_repository(repository, self.engine),
+                "subdomain": name,
+                "ref": "main",
+            }
+            if commit is not None:
+                payload["expectedCommit"] = commit
         if app_id:
             payload["appId"] = app_id
         # Retrying an accepted request still returns its durable result while the
@@ -318,7 +456,7 @@ class DeploymentService:
             return self.project_job(self.store.enqueue(payload, key, actor=actor))
         inspected = None
         if commit is not None:
-            inspected = self.preflight(user, repository, app_id)
+            inspected = self.preflight(user, repository, app_id, commit=commit if archive_mode else None)
             if inspected["commit"] != commit:
                 raise DeployError("PREFLIGHT_STALE", "仓库 main 分支已更新，请重新检查配置。")
             if inspected["subdomain"] != name:

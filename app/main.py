@@ -161,7 +161,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
     app.include_router(ows_release_router)
     app.include_router(pages)
     app.add_middleware(RequestMiddleware, max_body_bytes=settings.max_body_bytes,
-                       allowed_hosts=settings.allowed_hosts)
+                       allowed_hosts=settings.allowed_hosts,
+                       archive_max_body_bytes=settings.deploy_archive_max_bytes)
     # Last added middleware is outermost; CORS headers also wrap normalized 500s.
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                        allow_credentials=True, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
