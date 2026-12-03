@@ -218,6 +218,11 @@ class Worker:
             return
         restarted = result.get("restarted", [])
         self.store.finish_active_recovery(job["id"], success=True, restarted=restarted)
+        if result.get("metrics"):
+            try:
+                self.store.record_active_metrics(job["id"], result["metrics"])
+            except Exception:
+                pass
         if restarted:
             self.store.event(
                 job["id"], "recovery", "Stopped containers for the active release were restarted and checked."

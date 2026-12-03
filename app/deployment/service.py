@@ -126,11 +126,16 @@ class DeploymentService:
             """)
             for table, kind in [("jobs", "job"), ("apps", "app")]:
                 for event in ["INSERT", "UPDATE"]:
+                    update_cols = (
+                        " OF app_id, input, status, phase, snapshot, error, updated_at"
+                        if table == "jobs" and event == "UPDATE"
+                        else ""
+                    )
                     db.executescript(f"""
                     BEGIN IMMEDIATE;
                     DROP TRIGGER IF EXISTS community_{table}_{event.lower()};
                     CREATE TRIGGER community_{table}_{event.lower()}
-                    AFTER {event} ON {table} BEGIN
+                    AFTER {event}{update_cols} ON {table} BEGIN
                       INSERT INTO community_sync(kind,entity_id,target) VALUES('{kind}',NEW.id,'redis')
                       ON CONFLICT(kind,entity_id,target) DO UPDATE SET revision=revision+1;
                       INSERT INTO community_sync(kind,entity_id,target) VALUES('{kind}',NEW.id,'feishu')

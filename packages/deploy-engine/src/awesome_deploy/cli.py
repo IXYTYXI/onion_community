@@ -122,6 +122,22 @@ def load_settings(path: Path | None) -> Settings:
             or settings.max_cpu <= 0
         ):
             raise ValueError("CPU limit")
+        if (
+            isinstance(settings.cpu_reserve_ratio, bool)
+            or not isinstance(settings.cpu_reserve_ratio, (int, float))
+            or not math.isfinite(settings.cpu_reserve_ratio)
+            or not 0 < settings.cpu_reserve_ratio <= 1.0
+        ):
+            raise ValueError("CPU reserve ratio")
+        if (
+            isinstance(settings.min_service_cpu_reserve, bool)
+            or not isinstance(settings.min_service_cpu_reserve, (int, float))
+            or not math.isfinite(settings.min_service_cpu_reserve)
+            or not 0.01 <= settings.min_service_cpu_reserve <= 1.0
+        ):
+            raise ValueError("minimum service CPU reserve")
+        if type(settings.auto_tune_cpu_reserve) is not bool:
+            raise ValueError("auto tune CPU reserve")
         if not 1024 <= settings.port_start <= settings.port_end <= 65535 or settings.listen_port > 65535:
             raise ValueError("ports")
         if (not isinstance(settings.base_domain, str) or len(settings.base_domain) > 253

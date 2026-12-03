@@ -820,6 +820,36 @@ def test_failed_initial_deployments_release_subdomain_repeatedly_while_online_up
     assert deploy.name_available(person(2), "demo")
 
 
+def test_active_recovery_patrol_does_not_overwrite_deployment_timestamp_or_retrigger_sync(deploy):
+    job = queued(deploy)
+    fixed_deploy_time = 1700000000.0
+    with deploy.store._connection(write=True) as db:
+        db.execute(
+            "UPDATE apps SET subdomain='demo', active_release_id=?, updated_at=? WHERE id=?",
+            (job["id"], fixed_deploy_time, job["app_id"]),
+        )
+        db.execute(
+            "UPDATE jobs SET status='succeeded', phase='complete', updated_at=? WHERE id=?",
+            (fixed_deploy_time, job["id"]),
+        )
+        rev_before = db.execute(
+            "SELECT revision FROM community_sync WHERE kind='job' AND entity_id=? AND target='feishu'",
+            (job["id"],),
+        ).fetchone()[0]
+
+    deploy.store.begin_active_recovery(job["id"], "boot-1", now=fixed_deploy_time + 3600)
+    deploy.store.finish_active_recovery(job["id"], success=True, now=fixed_deploy_time + 3605)
+
+    projected = deploy.get_job(person(1), job["id"])
+    assert projected["updatedAt"] == fixed_deploy_time
+    with deploy.store._connection() as db:
+        rev_after = db.execute(
+            "SELECT revision FROM community_sync WHERE kind='job' AND entity_id=? AND target='feishu'",
+            (job["id"],),
+        ).fetchone()[0]
+    assert rev_after == rev_before
+
+
 def test_list_jobs_marks_personal_ownership_and_excludes_superseded_app_updates(deploy):
     owner_user = person(1)
     admin_user = person(2)
@@ -1028,3 +1058,100 @@ def test_archive_upload_enforces_10mb_limit_and_blocks_plaintext_env_and_symlink
     with pytest.raises(DeployError) as sym_err:
         deploy.preflight_archive(person(1), tar_buf.getvalue(), filename="sym.tar.gz")
     assert sym_err.value.code == "UNSAFE_SOURCE"
+
+
+def test_cpu_reserve_ratio_separates_request_from_limit_and_auto_tunes_reservations(tmp_path):
+    from dataclasses import replace
+
+    s = Settings(
+        _env_file=None,
+        news_sync_enabled=False,
+        deploy_state_root=tmp_path,
+        feishu_app_id="cli_aa04dd8797f8dbd1",
+        deploy_tenant_id="tenant-test",
+    )
+    svc = DeploymentService(s)
+    svc.engine = replace(
+        svc.engine,
+        max_cpu=1.0,
+        max_memory_mib=4096,
+        max_app_memory_mib=1024,
+        cpu_reserve_ratio=0.25,
+        min_service_cpu_reserve=0.05,
+        auto_tune_cpu_reserve=True,
+    )
+    svc.store.settings = svc.engine
+
+    actor = svc.actor(person(1))
+    # Even though declared burst CPU is 1.0 (equal to max_cpu=1.0), admission books 0.25 CPU,
+    # allowing multiple 1.0-burst apps to share the 1.0-core pool!
+    j1 = svc.store.enqueue(
+        {"repository": "https://github.com/team/a1.git", "subdomain": "app1", "ref": "main"},
+        "k1",
+        actor=actor,
+    )
+    j2 = svc.store.enqueue(
+        {"repository": "https://github.com/team/a2.git", "subdomain": "app2", "ref": "main"},
+        "k2",
+        actor=actor,
+    )
+    snap1 = {
+        "repository": "https://github.com/team/a1.git",
+        "commit": "a" * 40,
+        "manifest": {
+            "app": {"subdomain": "app1"},
+            "services": {"web": {"port": 8080, "resources": {"cpu": 1.0, "memoryMiB": 256}}},
+        },
+        "secret_versions": {},
+    }
+    snap2 = {
+        "repository": "https://github.com/team/a2.git",
+        "commit": "b" * 40,
+        "manifest": {
+            "app": {"subdomain": "app2"},
+            "services": {"web": {"port": 8080, "resources": {"cpu": 1.0, "memoryMiB": 256}}},
+        },
+        "secret_versions": {},
+    }
+    svc.store.reserve(j1["id"], snap1)
+    svc.store.reserve(j2["id"], snap2)
+    svc.store.finish(j1["id"])
+    svc.store.finish(j2["id"])
+
+    with svc.store._connection() as db:
+        r1 = db.execute("SELECT cpu FROM reservations WHERE job_id=?", (j1["id"],)).fetchone()[0]
+        r2 = db.execute("SELECT cpu FROM reservations WHERE job_id=?", (j2["id"],)).fetchone()[0]
+    assert r1 == 0.25
+    assert r2 == 0.25
+
+    # Simulate 3 idle 60-second telemetry windows on app1 (~0.002 cores used, 0 throttled):
+    # reservation automatically scales down from 0.25 to the 0.05 floor!
+    t0 = 1700000000.0
+    svc.store.record_active_metrics(
+        j1["id"], {"web": {"usage_usec": 100_000, "nr_throttled": 0, "throttled_usec": 0, "memory_mib": 42.0, "sampled_at": t0}}
+    )
+    svc.store.record_active_metrics(
+        j1["id"], {"web": {"usage_usec": 220_000, "nr_throttled": 0, "throttled_usec": 0, "memory_mib": 42.5, "sampled_at": t0 + 60}}
+    )
+    svc.store.record_active_metrics(
+        j1["id"], {"web": {"usage_usec": 340_000, "nr_throttled": 0, "throttled_usec": 0, "memory_mib": 43.0, "sampled_at": t0 + 120}}
+    )
+    with svc.store._connection() as db:
+        r1_idle = db.execute("SELECT cpu FROM reservations WHERE job_id=?", (j1["id"],)).fetchone()[0]
+    assert r1_idle == 0.05
+
+    # Simulate sustained load on app2 (~0.40 cores used, with throttling) -> scales up bounded by max_cpu!
+    svc.store.record_active_metrics(
+        j2["id"], {"web": {"usage_usec": 0, "nr_throttled": 0, "throttled_usec": 0, "memory_mib": 120.0, "sampled_at": t0}}
+    )
+    svc.store.record_active_metrics(
+        j2["id"], {"web": {"usage_usec": 24_000_000, "nr_throttled": 5, "throttled_usec": 50_000, "memory_mib": 125.0, "sampled_at": t0 + 60}}
+    )
+    svc.store.record_active_metrics(
+        j2["id"], {"web": {"usage_usec": 48_000_000, "nr_throttled": 12, "throttled_usec": 110_000, "memory_mib": 128.0, "sampled_at": t0 + 120}}
+    )
+    with svc.store._connection() as db:
+        r2_busy = db.execute("SELECT cpu FROM reservations WHERE job_id=?", (j2["id"],)).fetchone()[0]
+        total_cpu = db.execute("SELECT SUM(cpu) FROM reservations").fetchone()[0]
+    assert r2_busy == 0.6
+    assert total_cpu <= svc.engine.max_cpu

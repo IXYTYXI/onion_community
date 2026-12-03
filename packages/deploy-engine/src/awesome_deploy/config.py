@@ -22,6 +22,9 @@ class Settings:
     port_start: int = 20000
     port_end: int = 29999
     max_cpu: float = 6.0
+    cpu_reserve_ratio: float = 1.0
+    min_service_cpu_reserve: float = 0.05
+    auto_tune_cpu_reserve: bool = False
     max_memory_mib: int = 6144
     max_app_memory_mib: int = 500
     build_timeout: int = 900
@@ -75,6 +78,15 @@ class Settings:
     @property
     def database_path(self) -> Path:
         return self.state_dir / "platform.sqlite3"
+
+
+def initial_cpu_reserve(declared_cpu: float, settings: Settings) -> float:
+    """Compute admission CPU reservation (Request) from declared burst ceiling (Limit)."""
+    declared = float(declared_cpu)
+    if settings.cpu_reserve_ratio >= 1.0:
+        return declared
+    floor = min(declared, float(settings.min_service_cpu_reserve))
+    return round(max(floor, declared * float(settings.cpu_reserve_ratio)), 4)
 
 
 def validate_identity_settings(settings: Settings) -> None:

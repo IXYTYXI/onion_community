@@ -1277,7 +1277,50 @@ class DeploymentBackend:
                 bounded()
                 self._health_service(job, name, deadline)
                 checked.add(name)
-        return {"restarted": restarted}
+        metrics = {}
+        for name in services:
+            row = containers.get(self._container(job, name))
+            sample = self._sample_container_metrics(row) if row else None
+            if sample is not None:
+                metrics[name] = sample
+        return {"restarted": restarted, "metrics": metrics}
+
+    @staticmethod
+    def _sample_container_metrics(row):
+        """Read kernel cgroup v2 CPU usage, throttling counters, and memory for a running container."""
+        try:
+            pid = (row.get("State") or {}).get("Pid")
+            if type(pid) is not int or pid <= 1:
+                return None
+            cgroup_raw = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+            rel = None
+            for line in cgroup_raw.splitlines():
+                if line.startswith("0::/"):
+                    rel = line[4:].strip()
+                    break
+            if not rel or ".." in rel.split("/"):
+                return None
+            cg_root = Path("/sys/fs/cgroup").resolve()
+            cg_dir = (cg_root / rel).resolve()
+            if not cg_dir.is_relative_to(cg_root):
+                return None
+            cpu_stat = {}
+            for line in (cg_dir / "cpu.stat").read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) == 2:
+                    cpu_stat[parts[0]] = int(parts[1])
+            if "usage_usec" not in cpu_stat:
+                return None
+            mem_bytes = int((cg_dir / "memory.current").read_text(encoding="utf-8").strip())
+            return {
+                "usage_usec": cpu_stat["usage_usec"],
+                "nr_throttled": cpu_stat.get("nr_throttled", 0),
+                "throttled_usec": cpu_stat.get("throttled_usec", 0),
+                "memory_mib": round(mem_bytes / (1024 * 1024), 2),
+                "sampled_at": time.time(),
+            }
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def _stop_owned_containers(self, job, *, require_existing):
         from .storage_migration import resolve_job
@@ -1397,7 +1440,10 @@ class DeploymentBackend:
                     "UNSUPPORTED_ENVIRONMENT", "Environment values must be single-line strings in phase one"
                 )
         with EnvironmentFiles(self.settings).create(job["id"], environment) as env_path:
+            from .config import initial_cpu_reserve
+
             limits = self._runtime_resources(job)[name]
+            cpu_shares = max(2, min(10240, round(1024 * initial_cpu_reserve(float(limits["cpu"]), self.settings))))
             args = [
                 "container",
                 "create",
@@ -1411,6 +1457,8 @@ class DeploymentBackend:
                 self.settings.runtime_user,
                 "--cpus",
                 str(limits["cpu"]),
+                "--cpu-shares",
+                str(cpu_shares),
                 "--memory",
                 f"{limits['memoryMiB']}m",
                 "--memory-swap",

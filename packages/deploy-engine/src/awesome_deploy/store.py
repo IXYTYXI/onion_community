@@ -929,7 +929,7 @@ class Store:
                     "next_at": now + min(60 * 2 ** (attempts - 1), 900),
                 },
             }
-            db.execute("UPDATE jobs SET execution=?,updated_at=? WHERE id=?", (_json(state), now, job_id))
+            db.execute("UPDATE jobs SET execution=? WHERE id=?", (_json(state), job_id))
             return self._get(db, job_id)
 
     def finish_active_recovery(self, job_id, *, success, restarted=None, now=None):
@@ -951,8 +951,80 @@ class Store:
                     "next_at": now + (60 if success else min(60 * 2 ** (attempts - 1), 900)),
                 },
             }
-            db.execute("UPDATE jobs SET execution=?,updated_at=? WHERE id=?", (_json(state), now, job_id))
+            db.execute("UPDATE jobs SET execution=? WHERE id=?", (_json(state), job_id))
             return self._get(db, job_id)
+
+    def record_active_metrics(self, job_id, metrics):
+        """Persist cgroup CPU/memory telemetry and optionally right-size CPU reservations."""
+        from .config import initial_cpu_reserve
+
+        if not isinstance(metrics, dict) or not metrics:
+            return
+        with self._connection(write=True) as db:
+            job = self._require_active(db, job_id, allow_offline_pending=True)
+            services = ((job.get("snapshot") or {}).get("manifest") or {}).get("services") or {}
+            previous_all = dict(job["execution"].get("resource_metrics") or {})
+            current_res = dict(
+                db.execute("SELECT service, cpu FROM reservations WHERE job_id=?", (job_id,)).fetchall()
+            )
+            other_cpu = float(
+                db.execute(
+                    "SELECT COALESCE(SUM(cpu), 0) FROM reservations WHERE job_id<>?", (job_id,)
+                ).fetchone()[0]
+            )
+            updated_metrics = dict(previous_all)
+            new_res = dict(current_res)
+            for name, sample in sorted(metrics.items()):
+                if name not in services or not isinstance(sample, dict):
+                    continue
+                declared = float(services[name]["resources"]["cpu"])
+                floor = min(declared, float(self.settings.min_service_cpu_reserve))
+                prev = previous_all.get(name) if isinstance(previous_all.get(name), dict) else {}
+                dt = float(sample.get("sampled_at", 0)) - float(prev.get("sampled_at", 0))
+                du = int(sample.get("usage_usec", 0)) - int(prev.get("usage_usec", 0))
+                if prev and dt >= 5.0 and du >= 0:
+                    avg_cpu = round(du / (dt * 1_000_000.0), 4)
+                    throttled_delta = max(0, int(sample.get("nr_throttled", 0)) - int(prev.get("nr_throttled", 0)))
+                    prev_ema = float(prev.get("ema_cpu", avg_cpu))
+                    ema_cpu = round(max(avg_cpu, prev_ema * 0.8 + avg_cpu * 0.2), 4)
+                    samples = int(prev.get("samples", 0)) + 1
+                else:
+                    avg_cpu = prev.get("avg_cpu")
+                    throttled_delta = 0
+                    ema_cpu = float(prev.get("ema_cpu", 0.0))
+                    samples = 1
+                reserved_cpu = float(new_res.get(name, initial_cpu_reserve(declared, self.settings)))
+                if self.settings.auto_tune_cpu_reserve and samples >= 3 and name in new_res:
+                    if throttled_delta > 0:
+                        target = min(declared, round(max(ema_cpu * 1.5, reserved_cpu * 1.25, floor), 4))
+                    else:
+                        target = min(declared, round(max(floor, ema_cpu * 2.0), 4))
+                    if target > reserved_cpu:
+                        sibling_cpu = sum(v for k, v in new_res.items() if k != name)
+                        available = max(reserved_cpu, round(float(self.settings.max_cpu) - other_cpu - sibling_cpu, 4))
+                        target = min(target, available)
+                    if abs(target - reserved_cpu) >= 0.01:
+                        db.execute(
+                            "UPDATE reservations SET cpu=? WHERE job_id=? AND service=?",
+                            (target, job_id, name),
+                        )
+                        new_res[name] = target
+                        reserved_cpu = target
+                updated_metrics[name] = {
+                    "usage_usec": int(sample.get("usage_usec", 0)),
+                    "nr_throttled": int(sample.get("nr_throttled", 0)),
+                    "throttled_usec": int(sample.get("throttled_usec", 0)),
+                    "memory_mib": round(float(sample.get("memory_mib", 0.0)), 2),
+                    "sampled_at": float(sample.get("sampled_at", 0.0)),
+                    "avg_cpu": avg_cpu,
+                    "ema_cpu": ema_cpu,
+                    "throttled_delta": throttled_delta,
+                    "declared_cpu": declared,
+                    "reserved_cpu": reserved_cpu,
+                    "samples": samples,
+                }
+            state = {**job["execution"], "resource_metrics": updated_metrics}
+            db.execute("UPDATE jobs SET execution=? WHERE id=?", (_json(state), job_id))
 
     def next_job(self):
         with self._connection() as db:
@@ -1120,9 +1192,15 @@ class Store:
             # ownership before every reservation, including a frozen job replay.
             self._check_secret_scope(db, app, job, snapshot)
             existing = list(db.execute("SELECT service,port FROM reservations WHERE job_id=?", (job_id,)))
+            from .config import initial_cpu_reserve
+
             services = snapshot["manifest"]["services"]
             resources = [
-                (name, float(service["resources"]["cpu"]), int(service["resources"]["memoryMiB"]))
+                (
+                    name,
+                    initial_cpu_reserve(float(service["resources"]["cpu"]), self.settings),
+                    int(service["resources"]["memoryMiB"]),
+                )
                 for name, service in services.items()
             ]
             app_memory = db.execute(
