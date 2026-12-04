@@ -26,9 +26,9 @@ Vue 部署向导已接入 `/api/v1/deployment`，复用社区 Cookie/Bearer 身�
 
 ### 用户填写运行密钥
 
-部署页顶部“下载部署配置 Skill”提供完整的 `awesome-deploy-protocol-20261117-r4.zip` 安装包，SHA-256 为 `9482745a95d4b7bc4525556dba0c5c3e9368377c18fbf7bd82d319e67d8a2a4e`。r4 已写入下述页面密钥填写流程；安装时保留整个 `awesome-deploy-protocol` 目录。
+部署页顶部“下载部署配置 Skill”提供完整的 `awesome-deploy-protocol-20261204-r6.zip` 安装包，支持先适配当前项目、对 UI 项目进行运行界面实测，再按需选择 Git 仓库或压缩包交付；安装时保留整个 `awesome-deploy-protocol` 目录。包的 SHA-256 为 `8a0d35b96b5ddb2383cf32d88137cfc58c3591c44001cac9910415840620d5b1`。
 
-仓库根目录的 `awesome.yaml` 可以在服务中声明 `secretRefs`，例如：
+Git 仓库或压缩包项目根目录的 `awesome.yaml` 可以在服务中声明 `secretRefs`，例如：
 
 ```yaml
 services:
@@ -37,7 +37,9 @@ services:
       MODEL_API_KEY: MODEL_API_KEY
 ```
 
-这里的键是应用运行时的环境变量，值是平台中的秘密引用名，均不是实际密钥。向导在连接仓库后通过服务端受控 Git 传输读取 main 分支根目录的 `awesome.yaml`，校验清单并只返回引用名、所属服务、环境变量、提交版本和密钥状态。没有需要用户填写的密钥时，自动跳到项目名称；`app.subdomain` 自动填入且必须与最终名称一致。加密密钥库模式下，输入只暂存在当前页面内存，最终提交重新读取 main 并核对提交版本，在同一 SQLite 事务中创建缺失密钥和部署任务；任务执行前仍会重新校验固定版本。现有值不会回显或覆盖；平台管理的 `MASTER_KEY` 自动生成，状态为「需要恢复」时须由管理员处理。刷新或离开页面会丢弃未提交输入，不写入浏览器本地存储、Git、部署任务、Redis 或飞书台账。
+这里的键是应用运行时的环境变量，值是平台中的秘密引用名，均不是实际密钥。向导在选择 Git 仓库后通过服务端受控 Git 传输读取 main 分支根目录的 `awesome.yaml`；选择压缩包时先上传并预检本地代码包。两种方式都校验清单并只返回引用名、所属服务、环境变量、固定版本和密钥状态。压缩包不要求先上传 GitHub。没有需要用户填写的密钥时，自动跳到项目名称；`app.subdomain` 自动填入且必须与最终名称一致。加密密钥库模式下，输入只暂存在当前页面内存，最终提交核对 Git 提交或压缩包摘要，在同一 SQLite 事务中创建缺失密钥和部署任务；任务执行前仍会重新校验固定版本。现有值不会回显或覆盖；平台管理的 `MASTER_KEY` 自动生成，状态为「需要恢复」时须由管理员处理。刷新或离开页面会丢弃未提交输入，不写入浏览器本地存储、Git、部署任务、Redis 或飞书台账。
+
+压缩包入口支持 `.zip`、`.tar.gz`、`.tgz`、`.tar`，上传大小上限 10 MiB；包内需要根目录 `awesome.yaml` 和源码构建所需的 Dockerfile 及业务文件，可自动剥离一层外层目录。不得包含明文 `.env`。已有压缩包应用更新时重新上传新包并沿用保存的密钥；Git 与压缩包来源不能在更新时互换。
 
 引擎默认 `secret_backend: "legacy"`，依赖服务器文件权限保护密钥；旧模式不支持部署前原子保存，向导会提示用户先提交任务，待任务报 `SECRET_NOT_FOUND` 后在该任务下填写并继续。旧任务的补填入口继续保留。生产环境若要求静态加密，须按引擎密钥库运维说明完成初始化或迁移，再显式启用 `encrypted`，不能仅更改配置值。运行时访问公网 API 还需单独启用并验收受控 HTTPS 出口。
 
@@ -77,7 +79,8 @@ Redis 缓存部署详情 5 秒，查询必须重新鉴权并比较 SQLite update
 ## 接口
 
 - GET /api/v1/deployment/options：执行开关、域名、仓库白名单、内存限制。
-- POST /api/v1/deployment/jobs：repository/name/app_id（可选），必须传 Idempotency-Key；固定 main。相同请求重试复用 key。
+- POST /api/v1/deployment/archive：上传本地代码包并预检 `awesome.yaml`，返回压缩包摘要与来源标识。
+- POST /api/v1/deployment/jobs：repository/name/app_id（可选），必须传 Idempotency-Key；Git 来源固定 main，压缩包来源使用预检摘要。相同请求重试复用 key。
 - GET /api/v1/deployment/jobs：当前用户可见的最近任务；前端据此提供已有应用的更新入口。
 - GET /api/v1/deployment/jobs/{id}：受权限控制的进度；已提交后刷新页面会找回未完成任务。
 
