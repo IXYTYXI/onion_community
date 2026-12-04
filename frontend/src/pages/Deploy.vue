@@ -209,7 +209,7 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
         <PageHeading>一键部署<span class="deployment-dot">.</span></PageHeading>
         <p>从代码仓库，到你的应用。</p>
       </div>
-      <a class="deploy-skill-download" href="/assets/awesome-deploy-protocol-20261203-r5.zip" download="awesome-deploy-protocol-20261203-r5.zip" title="下载完整 Skill 安装包（r5，支持 Git 仓库与压缩包交付）">
+      <a class="deploy-skill-download" href="/assets/awesome-deploy-protocol-20261204-r6.zip" download="awesome-deploy-protocol-20261204-r6.zip" title="下载完整 Skill 安装包（r6，包含界面实测要求）">
         <Icon name="file-down" />下载部署配置 Skill
       </a>
     </header>

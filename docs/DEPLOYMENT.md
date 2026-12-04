@@ -26,7 +26,7 @@ Vue 部署向导已接入 `/api/v1/deployment`，复用社区 Cookie/Bearer 身�
 
 ### 用户填写运行密钥
 
-部署页顶部“下载部署配置 Skill”提供完整的 `awesome-deploy-protocol-20261203-r5.zip` 安装包，支持先适配当前项目，再按需选择 Git 仓库或压缩包交付；安装时保留整个 `awesome-deploy-protocol` 目录。包的 SHA-256 为 `52e52760ae6041a0ab57e3fc2865bf3da01a7ffd8fdb05f9dea8348c337855f0`。
+部署页顶部“下载部署配置 Skill”提供完整的 `awesome-deploy-protocol-20261204-r6.zip` 安装包，支持先适配当前项目、对 UI 项目进行运行界面实测，再按需选择 Git 仓库或压缩包交付；安装时保留整个 `awesome-deploy-protocol` 目录。包的 SHA-256 为 `8a0d35b96b5ddb2383cf32d88137cfc58c3591c44001cac9910415840620d5b1`。
 
 Git 仓库或压缩包项目根目录的 `awesome.yaml` 可以在服务中声明 `secretRefs`，例如：
 

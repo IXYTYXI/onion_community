@@ -7,7 +7,7 @@ description: "当开发的新项目计划部署到 Awesome Deploy，或需要编
 
 让开发者和 AI 在设计、开发和交付阶段就遵守平台能够执行的条件。本 Skill 规范的是用户的业务项目，不是要求修改部署平台。
 
-协议修订：2026-12-03-r5；核对的平台实现：0.11.8，社区压缩包入口按 2026-12-03 代码核对。协议修订、平台版本、清单 schemaVersion 是三个概念。完整规范和示例随包提供，无需部署凭证、飞书文档权限或运行中的平台即可阅读使用。
+协议修订：2026-12-04-r6；核对的平台实现：0.11.8，社区压缩包入口按 2026-12-03 代码核对。协议修订、平台版本、清单 schemaVersion 是三个概念。完整规范和示例随包提供，无需部署凭证、飞书文档权限或运行中的平台即可阅读使用。
 
 ## 开发前先确定边界
 
@@ -46,6 +46,7 @@ description: "当开发的新项目计划部署到 Awesome Deploy，或需要编
 - [单服务完整示例](assets/examples/simple-web/awesome.yaml)和[前端/API 完整示例](assets/examples/frontend-api/awesome.yaml)各自目录包含可配套运行的 Dockerfile 与示例程序。它们用于说明结构，不得用示例程序覆盖用户业务，也不强制项目使用 Python。
 - 只有确需持久数据时才参考[持久服务清单](assets/persistent-service.yaml)；它是声明模板，需要项目自己的 Dockerfile 和实际使用 /data 的应用。
 - [官方 v2 JSON Schema](assets/awesome-v2.schema.json)可离线用于编辑器校验。Schema 不覆盖全部执行限制；不能把只通过 Schema 说成通过完整平台校验。
+- 项目包含网页或应用界面时，按[界面验证](references/resources-and-delivery.md#界面验证仅-ui-项目)实际打开运行界面并操作本次涉及的页面与状态；构建成功、单测通过或健康检查返回成功，都不能代替界面实测。无可用运行界面时明确列出未验证项，不声称 UI 已通过。
 - 交付项目的真实源码、清单、构建文件、无秘密值的配置说明和验证结论。按[交付检查表](references/resources-and-delivery.md#交付检查表)说明已验证、未验证和不兼容项。完整平台解析器不可用时，明确仅完成静态检查；只读过本协议不能声称已构建或上线。
 
 本 Skill 不签发凭证、不查询用户身份、不提交部署、不重启平台，也不自动启动本机 Docker Desktop。用户另行要求真实部署时，再选用有授权的部署入口。安装时保留整个 awesome-deploy-protocol 目录；Codex 可放到其 skills 目录，其他 AI 工具也可直接读取 SKILL.md 和相关参考文件。
