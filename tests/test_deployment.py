@@ -1155,3 +1155,195 @@ def test_cpu_reserve_ratio_separates_request_from_limit_and_auto_tunes_reservati
         total_cpu = db.execute("SELECT SUM(cpu) FROM reservations").fetchone()[0]
     assert r2_busy == 0.6
     assert total_cpu <= svc.engine.max_cpu
+
+
+def test_shared_group_state_dir_allows_encrypted_preflight_secrets_and_worker_lock(tmp_path, monkeypatch, capsys):
+    import base64
+    import os
+    import sqlite3
+    import stat
+    from types import SimpleNamespace
+    from awesome_deploy import cli as engine_cli
+    from awesome_deploy.config import Settings as EngineSettings
+    from awesome_deploy.source import GitSource
+    from awesome_deploy.vault_format import ensure_schema, set_format
+    from awesome_deploy.secret_vault import SecretVault
+    from awesome_deploy.worker import Worker
+
+    gid = os.getegid()
+    state = tmp_path / "shared-state"
+    state.mkdir(mode=0o2770)
+    os.chown(state, -1, gid)
+    os.chmod(state, 0o2770)
+    key_dir = tmp_path / "credentials"
+    key_dir.mkdir(mode=0o700)
+    key = key_dir / "root.json"
+    key.write_text(json.dumps({"format": 1, "active": "k1", "keys": {
+        "k1": base64.b64encode(os.urandom(32)).decode()}}))
+    key.chmod(0o600)
+    app_secret = key_dir / "feishu.secret"
+    app_secret.write_text("secret-token")
+    app_secret.chmod(0o600)
+
+    engine = EngineSettings(
+        state_dir=state,
+        auth_mode="feishu",
+        public_url="https://owscommunity.example.com",
+        feishu_app_id="cli_aa04dd8797f8dbd1",
+        feishu_tenant_key="tenant-test",
+        feishu_app_secret_file=app_secret,
+        secret_backend="encrypted",
+        secret_kek_file=key,
+    )
+    with sqlite3.connect(engine.database_path, isolation_level=None) as db:
+        db.row_factory = sqlite3.Row
+        ensure_schema(db)
+        db.execute("BEGIN IMMEDIATE")
+        set_format(db, engine, phase="active", migration_id="shared-test")
+        db.commit()
+    os.chown(engine.database_path, -1, gid)
+    os.chmod(engine.database_path, 0o660)
+
+    # Simulate legacy 0600 worker.lock created earlier, then healed by Worker under shared_group_gid.
+    lock_file = state / "worker.lock"
+    lock_file.write_bytes(b"")
+    os.chmod(lock_file, 0o600)
+
+    monkeypatch.setattr("app.deployment.service.load_settings", lambda _: engine)
+    settings = Settings(
+        _env_file=None,
+        news_sync_enabled=False,
+        deploy_state_root=state,
+        deploy_engine_config=tmp_path / "engine.json",
+        deploy_execution_enabled=True,
+        deploy_database_gid=gid,
+        feishu_app_id="cli_aa04dd8797f8dbd1",
+        deploy_tenant_id="tenant-test",
+    )
+    service = DeploymentService(settings)
+    monkeypatch.setattr(service, "executor_ready", lambda: True)
+
+    fake_backend = SimpleNamespace(
+        lock_fd=None,
+        recovery_boot_id=lambda: "boot-1",
+    )
+    worker = Worker(
+        service.engine,
+        service.store,
+        GitSource(service.engine),
+        fake_backend,
+        shared_group_gid=gid,
+    )
+    worker.ensure_lock_permissions()
+    assert stat.S_IMODE(lock_file.stat().st_mode) == 0o660
+
+    # 1. Archive (.zip) WITHOUT secretRefs works and writes 0660 archive in 2770/0770 archives dir
+    zip_plain = _make_zip_bytes({
+        "demo/awesome.yaml": json.dumps({
+            "schemaVersion": 1,
+            "app": {"name": "ZipPlain", "description": "No secrets", "subdomain": "zippln"},
+            "services": {
+                "web": {
+                    "kind": "web",
+                    "build": {"context": ".", "dockerfile": "Dockerfile"},
+                    "port": 8080,
+                    "healthcheck": {"type": "http", "path": "/health"},
+                }
+            },
+            "routes": [{"path": "/", "match": "prefix", "service": "web"}],
+        }),
+        "demo/Dockerfile": "FROM python:3.12-slim\nCMD [\"python\", \"-m\", \"http.server\", \"8080\"]\n",
+    })
+    pf_plain = service.preflight_archive(person(1), zip_plain, filename="plain.zip")
+    assert pf_plain["items"] == []
+    sub_plain = service.submit(
+        person(1), "archive://zippln", "zippln", "shared-zip-plain", commit=pf_plain["commit"]
+    )
+    assert sub_plain["subdomain"] == "zippln"
+    archive_blob = state / "archives" / f"{pf_plain['commit']}.tar.gz"
+    assert stat.S_IMODE(archive_blob.stat().st_mode) == 0o660
+    prepared_plain = GitSource(service.engine).prepare(service.store.get(sub_plain["id"]), lambda _: None)
+    assert prepared_plain["commit"] == pf_plain["commit"]
+
+    # 2. Archive (.zip) WITH secretRefs works under shared worker.lock + encrypted vault
+    zip_sec = _make_zip_bytes({
+        "demo/awesome.yaml": json.dumps({
+            "schemaVersion": 1,
+            "app": {"name": "ZipSec", "description": "With secrets", "subdomain": "zipsec"},
+            "services": {
+                "web": {
+                    "kind": "web",
+                    "build": {"context": ".", "dockerfile": "Dockerfile"},
+                    "port": 8080,
+                    "healthcheck": {"type": "http", "path": "/health"},
+                    "secretRefs": {"OPENAI_API_KEY": "ZIP_MODEL_KEY"},
+                }
+            },
+            "routes": [{"path": "/", "match": "prefix", "service": "web"}],
+        }),
+        "demo/Dockerfile": "FROM python:3.12-slim\nCMD [\"python\", \"-m\", \"http.server\", \"8080\"]\n",
+    })
+    pf_zip_sec = service.preflight_archive(person(1), zip_sec, filename="sec.zip")
+    sub_zip_sec = service.submit(
+        person(1),
+        "archive://zipsec",
+        "zipsec",
+        "shared-zip-sec",
+        commit=pf_zip_sec["commit"],
+        values={"ZIP_MODEL_KEY": "zip-secret-val"},
+    )
+    assert sub_zip_sec["subdomain"] == "zipsec"
+
+    # 3. GitHub repo WITHOUT secretRefs + GitHub repo WITH secretRefs & MASTER_KEY both work
+    manifests = {
+        "https://github.com/team/ghplain.git": (
+            "b" * 40,
+            {"app": {"subdomain": "ghpln"}, "services": {"web": {"secretRefs": {}}}},
+        ),
+        "https://github.com/team/ghsec.git": (
+            "c" * 40,
+            {
+                "app": {"subdomain": "ghsec"},
+                "services": {"web": {"secretRefs": {"MODEL_KEY": "API_KEY", "MASTER_KEY": "DATA_MASTER"}}},
+            },
+        ),
+    }
+    monkeypatch.setattr(
+        GitSource,
+        "inspect",
+        lambda self, repository, ref="main", **kwargs: {
+            "repository": repository,
+            "commit": manifests[repository][0],
+            "manifest": manifests[repository][1],
+        },
+    )
+
+    pf_gh_plain = service.preflight(person(1), "https://github.com/team/ghplain")
+    assert pf_gh_plain["items"] == []
+    sub_gh_plain = service.submit(
+        person(1), "https://github.com/team/ghplain", "ghpln", "shared-gh-plain", commit="b" * 40
+    )
+    assert sub_gh_plain["subdomain"] == "ghpln"
+
+    result = service.submit(
+        person(1),
+        "https://github.com/team/ghsec",
+        "ghsec",
+        "shared-gh-submit",
+        commit="c" * 40,
+        values={"API_KEY": "secret-from-github-flow"},
+    )
+    assert result["subdomain"] == "ghsec"
+    with service.store._connection() as db:
+        app_id = service.store.get(result["id"])["app_id"]
+        vault = SecretVault(service.engine)
+        assert {item["name"] for item in vault.metadata(db, app_id)} == {"API_KEY", "DATA_MASTER"}
+
+    # 4. Operator CLI commands (vault-check & user-list) must succeed on 2770 state_dir
+    #    WITHOUT downgrading worker.lock or platform.sqlite3 back to 0600!
+    monkeypatch.setattr(engine_cli, "load_settings", lambda _: service.engine)
+    assert engine_cli.main(["vault-check"]) == 0
+    assert engine_cli.main(["user-list"]) == 0
+    capsys.readouterr()
+    assert stat.S_IMODE(lock_file.stat().st_mode) == 0o660
+    assert stat.S_IMODE(engine.database_path.stat().st_mode) == 0o660

@@ -100,7 +100,9 @@ class DeploymentService:
             shared_database_gid=settings.deploy_database_gid,
         )
         self.access = AccessStore(self.engine, identity=self.identity)
-        self.secrets = DeploymentSecrets(self.engine, self.store)
+        self.secrets = DeploymentSecrets(
+            self.engine, self.store, shared_group_gid=settings.deploy_database_gid
+        )
         self.install_outbox()
 
     def install_outbox(self):

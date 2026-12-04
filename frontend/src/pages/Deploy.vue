@@ -172,6 +172,11 @@ function revealStep() {
 const progress = computed(() => Math.round((step.value / 4) * 100));
 const skippedSecrets = computed(() => !!preflight.value && !preflight.value.items.some((item) =>
   item.state === "unavailable" || (item.state === "missing" && !item.managed)));
+const isNoticeError = computed(() => {
+  const text = notice.value || "";
+  if (!text) return false;
+  return !text.startsWith("正在") && !text.includes("无需配置密钥，已跳过该步骤");
+});
 const domainName = computed(() => form.name || "项目名称");
 async function continueStep() {
   if (step.value === 4) return submit();
@@ -748,6 +753,14 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
               </template>
             </div>
           </Transition>
+          <p
+            v-if="notice"
+            class="deployment-notice"
+            :class="{ 'deployment-notice--error': isNoticeError }"
+            :role="isNoticeError ? 'alert' : 'status'"
+          >
+            <Icon :name="isNoticeError ? 'triangle-alert' : 'info'" />{{ notice }}
+          </p>
           <div class="wizard-actions">
             <button
               v-if="step > 0"
@@ -792,9 +805,6 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
           @continued="viewJob"
           @update:scope-mode="scopeMode = $event"
         />
-        <p v-if="notice" class="deployment-notice" role="status">
-          <Icon name="info" />{{ notice }}
-        </p>
         </div>
 
         <aside class="deploy-blueprint" aria-label="应用配置概览">
@@ -1725,6 +1735,12 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
   padding: 12px 14px;
   background: #edf4fd;
   border-radius: 9px;
+}
+.deployment-notice--error {
+  color: #a63a26;
+  background: #fff4f1;
+  border: 1px solid #f2c4ba;
+  font-weight: 550;
 }
 .deploy-blueprint {
   position: sticky;

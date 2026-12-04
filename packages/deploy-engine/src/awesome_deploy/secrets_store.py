@@ -64,9 +64,31 @@ class SecretStore:
                 pass
             return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
 
+    @staticmethod
+    def _caller_groups() -> set[int]:
+        return {os.getegid(), *os.getgroups()}
+
+    @classmethod
+    def _check_state_directory(cls, info, *, shared_group_gid: int | None = None) -> int | None:
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError("unsafe secret store metadata")
+        mode = stat.S_IMODE(info.st_mode)
+        if shared_group_gid is not None:
+            if (
+                info.st_gid != shared_group_gid
+                or shared_group_gid not in cls._caller_groups()
+                or mode not in {0o770, 0o2770}
+            ):
+                raise OSError("unsafe shared state directory metadata")
+            return shared_group_gid
+        if mode == 0o2770 and info.st_gid in cls._caller_groups():
+            return info.st_gid
+        cls._check_private(info, directory=True)
+        return None
+
     @contextmanager
-    def _open_state_directory(self, *, create: bool = False):
-        """Open a private state directory without following any ancestor symlink.
+    def _open_state_directory(self, *, create: bool = False, shared_group_gid: int | None = None):
+        """Open a private or explicitly group-shared state directory without following symlinks.
 
         System ancestors need not be private or owned by this UID. Existing state
         and secret directories are checked, never chmodded or repaired.
@@ -80,7 +102,11 @@ class SecretStore:
                 child = self._open_child_directory(descriptor, part, create=create)
                 os.close(descriptor)
                 descriptor = child
-            self._check_private(os.fstat(descriptor), directory=True)
+            cls_check = self._check_state_directory if shared_group_gid is not None else None
+            if cls_check is not None:
+                cls_check(os.fstat(descriptor), shared_group_gid=shared_group_gid)
+            else:
+                self._check_private(os.fstat(descriptor), directory=True)
             yield descriptor
         finally:
             os.close(descriptor)

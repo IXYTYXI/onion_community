@@ -84,19 +84,46 @@ def worker_lock(settings):
     """Same ordering as deployment: worker lock before any SQLite write."""
     store = SecretStore(settings)
     try:
-        with store._open_state_directory(create=True) as directory:
+        shared_gid = None
+        if getattr(settings, "secret_backend", "legacy") == "encrypted":
+            try:
+                st = os.lstat(settings.state_dir)
+                if (
+                    stat.S_ISDIR(st.st_mode)
+                    and stat.S_IMODE(st.st_mode) in {0o770, 0o2770}
+                    and st.st_gid in SecretStore._caller_groups()
+                ):
+                    shared_gid = st.st_gid
+            except OSError:
+                pass
+        with store._open_state_directory(create=True, shared_group_gid=shared_gid) as directory:
+            lock_mode = 0o660 if shared_gid is not None else 0o600
             fd = os.open("worker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                         0o600, dir_fd=directory)
+                         lock_mode, dir_fd=directory)
             try:
                 info = os.fstat(fd)
                 current = os.stat("worker.lock", dir_fd=directory, follow_symlinks=False)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                         or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)):
                     raise _conflict()
+                if shared_gid is not None:
+                    mode = stat.S_IMODE(info.st_mode)
+                    if info.st_uid == os.getuid() and mode == 0o600:
+                        if info.st_gid != shared_gid:
+                            os.fchown(fd, -1, shared_gid)
+                        os.fchmod(fd, 0o660)
+                        info = os.fstat(fd)
+                        mode = stat.S_IMODE(info.st_mode)
+                    if info.st_gid != shared_gid or (mode & 0o117) != 0 or mode not in {0o660, 0o600}:
+                        raise _conflict()
+                elif info.st_uid != os.getuid():
+                    raise _conflict()
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # Older workers created this non-secret lock with the process
-                # umask. Normalize the verified inode, without replacing it.
-                os.fchmod(fd, 0o600)
+                # Normalize the verified inode without breaking shared-group 0660 mode.
+                if shared_gid is None:
+                    os.fchmod(fd, 0o600)
+                elif info.st_uid == os.getuid():
+                    os.fchmod(fd, 0o660)
                 yield
             finally:
                 os.close(fd)

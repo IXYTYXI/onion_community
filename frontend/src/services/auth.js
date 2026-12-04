@@ -28,7 +28,17 @@ async function refresh() {
     credentials: "same-origin",
     cache: "no-store",
   });
-  const b = await r.json();
+  let b = {};
+  try {
+    b = await r.json();
+  } catch {
+    b = {
+      message:
+        r.status === 504
+          ? "请求超时，请检查仓库网络连通性后重试。"
+          : `服务响应异常 (${r.status})，请稍后重试。`,
+    };
+  }
   if (!r.ok) {
     user.value = null;
     csrf = "";
@@ -49,7 +59,17 @@ async function request(path, options = {}) {
     credentials: "same-origin",
     cache: "no-store",
   });
-  const b = await r.json();
+  let b = {};
+  try {
+    b = await r.json();
+  } catch {
+    b = {
+      message:
+        r.status === 504
+          ? "请求超时，请检查仓库网络连通性后重试。"
+          : `服务响应异常 (${r.status})，请稍后重试。`,
+    };
+  }
   if (r.status === 401) {
     user.value = null;
     csrf = "";

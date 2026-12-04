@@ -86,8 +86,10 @@ async def main():
                         service.store,
                         GitSource(service.engine),
                         backend,
+                        shared_group_gid=settings.deploy_database_gid,
                     )
                     worker.access = service.access
+                    await asyncio.to_thread(worker.ensure_lock_permissions)
                     with service.store._connection() as db:
                         db.execute(
                             "CREATE TABLE IF NOT EXISTS community_runtime(key TEXT PRIMARY KEY,value TEXT NOT NULL)"

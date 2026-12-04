@@ -12,12 +12,46 @@ from .source import GitSource
 
 
 class Worker:
-    def __init__(self, settings, store, source, backend):
+    def __init__(self, settings, store, source, backend, *, shared_group_gid: int | None = None):
         self.settings = settings
         self.store = store
         self.source = source
         self.backend = backend
+        self.shared_group_gid = shared_group_gid
         self.access = AccessStore(settings)
+
+    def _effective_shared_gid(self) -> int | None:
+        if self.shared_group_gid is not None:
+            return self.shared_group_gid
+        try:
+            st = os.lstat(self.settings.state_dir)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and stat.S_IMODE(st.st_mode) in {0o770, 0o2770}
+                and st.st_gid in {os.getegid(), *os.getgroups()}
+            ):
+                return st.st_gid
+        except OSError:
+            pass
+        return None
+
+    def ensure_lock_permissions(self) -> None:
+        """Ensure worker.lock is group-writable when API and Worker share state_dir via a dedicated group."""
+        gid = self._effective_shared_gid()
+        if gid is None:
+            return
+        self.settings.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(self.settings.state_dir / 'worker.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o660)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise DeployError('UNSAFE_WORKER_LOCK', '部署执行锁的文件身份不安全。')
+            if info.st_uid == os.getuid():
+                if info.st_gid != gid:
+                    os.fchown(fd, -1, gid)
+                os.fchmod(fd, 0o660)
+        finally:
+            os.close(fd)
 
     def run_once(self):
         """Process one job, or return False when idle or another worker owns the lock.
@@ -27,12 +61,26 @@ class Worker:
         There is deliberately no expiring lease or automatic timed takeover.
         """
         self.settings.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock_fd = os.open(self.settings.state_dir / 'worker.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        gid = self._effective_shared_gid()
+        lock_mode = 0o660 if gid is not None else 0o600
+        lock_fd = os.open(self.settings.state_dir / 'worker.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, lock_mode)
         with os.fdopen(lock_fd, 'a+b') as lock:
             info = os.fstat(lock.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise DeployError('UNSAFE_WORKER_LOCK', '部署执行锁的文件身份不安全。')
-            os.fchmod(lock.fileno(), 0o600)
+            if gid is not None:
+                if info.st_uid == os.getuid():
+                    if info.st_gid != gid:
+                        os.fchown(lock.fileno(), -1, gid)
+                    os.fchmod(lock.fileno(), 0o660)
+                    info = os.fstat(lock.fileno())
+                mode = stat.S_IMODE(info.st_mode)
+                if info.st_gid != gid or (mode & 0o117) != 0:
+                    raise DeployError('UNSAFE_WORKER_LOCK', '部署执行锁的文件身份不安全。')
+            else:
+                if info.st_uid != os.getuid():
+                    raise DeployError('UNSAFE_WORKER_LOCK', '部署执行锁的文件身份不安全。')
+                os.fchmod(lock.fileno(), 0o600)
             try:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

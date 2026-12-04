@@ -1,0 +1,27 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN
+  All artifacts must be written in zh-CN.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Project: OWS 社区与一键部署平台 (onion_community)
+  Architecture:
+    - Web 控制面 (`app/`): FastAPI + Redis + SQLite，线上以独立系统用户 `ows-community` 双槽位蓝绿运行（:8000 / :8001）。
+    - 前端应用 (`frontend/`): Vue 3 + Vite 多入口构建，由 `scripts/ci_frontend.mjs` 校验构建指纹。
+    - 部署引擎 (`packages/deploy-engine/`): 本地集成 `awesome-deploy`，Worker 执行器（`app.deployment.worker`）线上以独立系统用户 `awesome` 运行，驱动 Rootless Docker、受控网关助手与 XFS 配额助手。
+    - 共享状态边界: 线上 API (`ows-community`) 与 Worker (`awesome`) 通过专用属组 `DEPLOY_DATABASE_GID` 共享 `state_dir`（目录 `2770`/`0770`，`platform.sqlite3` 与 `worker.lock` 及归档文件 `0660`）并启用 `secret_backend="encrypted"` 信封加密；本地或单用户环境默认保持严格 `0700`/`0600` 私有权限。
+
+rules:
+  proposal:
+    - 必须明确列出受影响的子系统边界（如：Git 仓库来源、压缩包来源、信封加密密钥、Worker 锁、CLI 运维命令、前端交互）并声明不破坏既有链路。
+  design:
+    - 涉及 `state_dir`、SQLite、文件锁或权限校验的变更，必须同时说明单用户私有模式（`0700`/`0600`）与生产双用户共享属组模式（`2770`/`0660`）下的行为。
+  tasks:
+    - 涉及部署模块的改动，必须包含跨链路回归测试任务（同时覆盖 Git 仓库与 `.zip` 压缩包、带 `secretRefs` 与无密钥、以及运维 CLI 巡检）。
+
+operations:
+  apply:
+    guidance:
+      - 修改部署后端或引擎后必须运行 `.venv/bin/pytest -q tests` 及相关 `packages/deploy-engine/tests` 用例；修改前端后必须运行 `node --test frontend/tests/*.test.js` 与 `npm --prefix frontend run build`。
+      - 绝不将 `var/` 下的本地演示或临时产物提交至 Git 或打包进发布镜像。

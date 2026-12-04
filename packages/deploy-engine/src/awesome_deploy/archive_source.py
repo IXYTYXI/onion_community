@@ -323,9 +323,13 @@ def _archives_directory(state_dir: Path, *, create: bool = False) -> Path:
     if archives.is_symlink():
         raise DeployError("UNSAFE_SOURCE", "压缩包存储目录不能为符号链接。")
     if create:
-        base.mkdir(parents=True, exist_ok=True, mode=0o770)
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
         parent_mode = stat.S_IMODE(base.stat().st_mode)
-        dir_mode = 0o2770 if (parent_mode & stat.S_ISGID) else 0o770
+        dir_mode = (
+            0o2770
+            if (parent_mode & stat.S_ISGID)
+            else (0o770 if (parent_mode & 0o070) else 0o700)
+        )
         archives.mkdir(exist_ok=True, mode=dir_mode)
         try:
             os.chmod(archives, dir_mode)
@@ -343,13 +347,14 @@ def store_normalized_archive(state_dir: Path, commit: str, archive_bytes: bytes)
         raise DeployError("UNSAFE_SOURCE", "目标压缩包路径不安全。")
     if target.is_file():
         return target
+    file_mode = 0o660 if (stat.S_IMODE(archives.stat().st_mode) & 0o070) else 0o600
     fd, tmp_name = tempfile.mkstemp(prefix=f".archive-{commit[:12]}-", dir=archives)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(archive_bytes)
             handle.flush()
-            os.fchmod(handle.fileno(), 0o660)
+            os.fchmod(handle.fileno(), file_mode)
         os.replace(tmp_path, target)
     except OSError as exc:
         tmp_path.unlink(missing_ok=True)

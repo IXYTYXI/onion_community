@@ -16,8 +16,9 @@ from .source import validate_ref, validate_repository
 
 
 class DeploymentSecrets:
-    def __init__(self, settings, store):
+    def __init__(self, settings, store, *, shared_group_gid: int | None = None):
         self.settings, self.store = settings, store
+        self.shared_group_gid = shared_group_gid
         self.secrets = SecretStore(settings)
         self.encrypted = getattr(settings, "secret_backend", "legacy") == "encrypted"
 
@@ -115,11 +116,34 @@ class DeploymentSecrets:
     def _worker_lock(self):
         fd = None
         try:
-            with self.secrets._open_state_directory() as state_fd:
+            # Auto-support setgid 2770 shared state_dir (API + Worker split UIDs) in encrypted vault mode,
+            # or when shared_group_gid is explicitly configured.
+            effective_gid = self.shared_group_gid
+            if effective_gid is None and self.encrypted:
+                try:
+                    st = os.lstat(self.settings.state_dir)
+                    if stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) in {0o770, 0o2770} and st.st_gid in SecretStore._caller_groups():
+                        effective_gid = st.st_gid
+                except OSError:
+                    pass
+            with self.secrets._open_state_directory(shared_group_gid=effective_gid) as state_fd:
+                create_mode = 0o660 if effective_gid is not None else 0o600
                 fd = os.open("worker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                             0o600, dir_fd=state_fd)
+                             create_mode, dir_fd=state_fd)
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("unsafe worker lock")
+                if effective_gid is not None:
+                    mode = stat.S_IMODE(info.st_mode)
+                    if info.st_uid == os.getuid() and mode == 0o600:
+                        if info.st_gid != effective_gid:
+                            os.fchown(fd, -1, effective_gid)
+                        os.fchmod(fd, 0o660)
+                        info = os.fstat(fd)
+                        mode = stat.S_IMODE(info.st_mode)
+                    if info.st_gid != effective_gid or (mode & 0o117) != 0 or mode not in {0o660, 0o600}:
+                        raise OSError("unsafe shared worker lock")
+                elif info.st_uid != os.getuid():
                     raise OSError("unsafe worker lock")
                 current = os.stat("worker.lock", dir_fd=state_fd, follow_symlinks=False)
                 if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):

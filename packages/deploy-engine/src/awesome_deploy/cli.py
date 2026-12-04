@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 
@@ -220,8 +221,30 @@ def main(argv=None):
         settings = load_settings(args.config)
         os.umask(0o077)
         settings.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if settings.state_dir.is_symlink() or settings.state_dir.stat().st_mode & 0o077:
+        st = settings.state_dir.lstat()
+        dir_mode = stat.S_IMODE(st.st_mode)
+        shared_gid = (
+            st.st_gid
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and settings.secret_backend == "encrypted"
+                and dir_mode in {0o770, 0o2770}
+                and st.st_gid in {os.getegid(), *os.getgroups()}
+            )
+            else None
+        )
+        if not stat.S_ISDIR(st.st_mode) or (shared_gid is None and (dir_mode & 0o077)):
             raise DeployError("UNSAFE_STATE_DIRECTORY", "状态目录必须仅允许运维服务账号访问（0700）。")
+        shared_db_gid = (
+            shared_gid
+            if (
+                shared_gid is not None
+                and settings.database_path.exists()
+                and not settings.database_path.is_symlink()
+                and stat.S_IMODE(settings.database_path.stat().st_mode) == 0o660
+            )
+            else None
+        )
         if args.command == "init":
             password = getpass.getpass("设置运维密码（至少 12 位）：")
             if getpass.getpass("再次输入：") != password:
@@ -244,7 +267,7 @@ def main(argv=None):
             from .store import Store
             from .identity import IdentityStore
             Store(settings)  # Run legacy schema migrations before adding identity tables.
-            identities = IdentityStore(settings)
+            identities = IdentityStore(settings, shared_database_gid=shared_db_gid)
             try:
                 if args.command == "user-list":
                     print(json.dumps([{"userId": row["id"], "displayName": row["name"],
@@ -268,7 +291,7 @@ def main(argv=None):
             from .identity import IdentityStore
             from .api_credentials import ApiCredentialStore
             Store(settings)
-            identities = IdentityStore(settings)
+            identities = IdentityStore(settings, shared_database_gid=shared_db_gid)
             try:
                 credentials = ApiCredentialStore(settings)
                 if args.command == 'api-token-create':
@@ -351,7 +374,9 @@ def main(argv=None):
                 from .store import Store
                 from .worker import Worker
 
-                runner = Worker(settings, Store(settings), GitSource(settings), backend)
+                runner = Worker(
+                    settings, Store(settings), GitSource(settings), backend, shared_group_gid=shared_gid
+                )
                 while True:
                     worked = runner.run_once()
                     if args.once:
