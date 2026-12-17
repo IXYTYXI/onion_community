@@ -890,19 +890,38 @@ def test_list_jobs_marks_personal_ownership_and_excludes_superseded_app_updates(
     assert admin_list[old_job["id"]]["appUpdatable"] is False
 
 
-def test_community_service_supports_both_github_and_internal_gitlab_with_proxy_bypass(deploy):
+def test_community_service_rejects_internal_gitlab_by_default_with_archive_hint_and_allows_opt_in(deploy, tmp_path):
     from awesome_deploy.source import validate_repository
 
     assert "github.com" in deploy.engine.git_hosts
-    assert "gitlab.yc345.tv" in deploy.engine.git_hosts
-    assert "gitlab.yc345.tv" in deploy.engine.git_no_proxy_hosts
-    assert (
-        validate_repository("https://gitlab.yc345.tv/fengyang1/owsc", deploy.engine)
-        == "https://gitlab.yc345.tv/fengyang1/owsc.git"
-    )
+    assert "gitlab.yc345.tv" not in deploy.engine.git_hosts
+    assert "gitlab.yc345.tv" not in deploy.engine.git_no_proxy_hosts
     assert (
         validate_repository("https://github.com/IXYTYXI/onion_community", deploy.engine)
         == "https://github.com/IXYTYXI/onion_community.git"
+    )
+    with pytest.raises(DeployError) as gl_err:
+        deploy.preflight(person(1), "https://gitlab.yc345.tv/hr/owsc")
+    assert gl_err.value.code == "INVALID_REPOSITORY"
+    assert "无法直连内网 GitLab" in gl_err.value.message
+    assert "上传压缩包" in gl_err.value.message
+
+    opt_in = DeploymentService(
+        Settings(
+            _env_file=None,
+            news_sync_enabled=False,
+            deploy_state_root=tmp_path / "optin",
+            feishu_app_id="cli_aa04dd8797f8dbd1",
+            deploy_tenant_id="tenant-test",
+            deploy_git_hosts_extra=["gitlab.yc345.tv"],
+            deploy_git_no_proxy_hosts=["gitlab.yc345.tv"],
+        )
+    )
+    assert "gitlab.yc345.tv" in opt_in.engine.git_hosts
+    assert "gitlab.yc345.tv" in opt_in.engine.git_no_proxy_hosts
+    assert (
+        validate_repository("https://gitlab.yc345.tv/hr/owsc", opt_in.engine)
+        == "https://gitlab.yc345.tv/hr/owsc.git"
     )
 
 

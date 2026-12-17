@@ -2,6 +2,7 @@ import re
 import secrets
 import time
 from dataclasses import replace
+from urllib.parse import urlsplit
 
 from awesome_deploy.access import AccessStore
 from awesome_deploy.cli import load_settings
@@ -334,6 +335,20 @@ class DeploymentService:
             "archiveSize": len(raw_bytes),
         }
 
+    def _validate_git_repository(self, repository: str) -> str:
+        if isinstance(repository, str):
+            try:
+                host = (urlsplit(repository.strip()).hostname or "").lower()
+            except ValueError:
+                host = ""
+            if host == "gitlab.yc345.tv" and host not in self.engine.git_hosts:
+                raise DeployError(
+                    "INVALID_REPOSITORY",
+                    "部署服务器位于公网，无法直连内网 GitLab（gitlab.yc345.tv），请切换「上传压缩包」部署，或使用公网 GitHub 仓库。",
+                    "repository",
+                )
+        return validate_repository(repository, self.engine)
+
     def preflight(self, user, repository, app_id=None, *, commit=None):
         actor = self.actor(user)
         if not actor["can_deploy"]:
@@ -342,7 +357,7 @@ class DeploymentService:
         repository = (
             validate_archive_repository(repository)
             if archive_mode
-            else validate_repository(repository, self.engine)
+            else self._validate_git_repository(repository)
         )
         previous = None
         if app_id:
@@ -444,7 +459,7 @@ class DeploymentService:
             if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)):
                 raise DeployError("INVALID_REQUEST", "仓库版本不正确，请重新检查。")
             payload = {
-                "repository": validate_repository(repository, self.engine),
+                "repository": self._validate_git_repository(repository),
                 "subdomain": name,
                 "ref": "main",
             }

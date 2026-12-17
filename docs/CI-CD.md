@@ -1,6 +1,6 @@
 # GitLab 主仓库与自动发布
 
-`https://gitlab.yc345.tv/fengyang1/owsc.git` 是唯一写入入口。GitHub
+`https://gitlab.yc345.tv/hr/owsc.git` 是唯一写入入口。GitHub
 `IXYTYXI/onion_communiyt` 是只读镜像；不要直接向 GitHub `main` 提交。
 GitLab `main` 的流水线依次测试、打包、推送 GitHub、发布到生产服务器。
 发布前还会从 Runner 检查服务器和 GitHub 的 SSH 连接，并核对固定的主机公钥。

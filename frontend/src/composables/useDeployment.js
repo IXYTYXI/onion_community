@@ -43,7 +43,7 @@ export function projectNameError(value) {
 }
 
 export function repositoryError(value, allowedHosts = null) {
-  if (!value.trim()) return "请填写 GitHub / GitLab 仓库地址。";
+  if (!value.trim()) return "请填写公网 Git 仓库地址。";
   try {
     const url = new URL(value.trim());
     const parts = url.pathname.replace(/\/$/, "").split("/").filter(Boolean);
@@ -69,12 +69,15 @@ export function repositoryError(value, allowedHosts = null) {
     if (Array.isArray(allowedHosts) && allowedHosts.length > 0) {
       const normalized = allowedHosts.map((item) => String(item).toLowerCase());
       if (!normalized.includes(host)) {
+        if (host === "gitlab.yc345.tv") {
+          return "部署服务器位于公网，无法直连内网 GitLab（gitlab.yc345.tv），请切换上方「上传压缩包」部署。";
+        }
         return `当前平台仅支持 ${allowedHosts.join(" / ")} 的 HTTPS 仓库地址。`;
       }
     }
     return "";
   } catch {
-    return "请输入完整的 HTTPS 仓库地址，例如 https://gitlab.yc345.tv/group/project.git 或 https://github.com/team/project.git。";
+    return "请输入完整的 HTTPS 仓库地址，例如 https://github.com/team/project.git。";
   }
 }
 
@@ -88,7 +91,7 @@ export function useDeployment() {
   const options = ref({
     executionEnabled: false,
     baseDomain: "awesome.guanghexinzhi.cn",
-    gitHosts: ["github.com", "gitlab.com", "gitlab.yc345.tv"],
+    gitHosts: ["github.com", "gitlab.com"],
     archiveMaxBytes: MAX_ARCHIVE_BYTES,
   });
   let timer,

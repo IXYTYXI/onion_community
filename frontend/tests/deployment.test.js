@@ -310,16 +310,20 @@ test("applications deduplicate subdomains, hide offline or never-succeeded faile
   );
 });
 
-test("repository allowlist accepts both GitHub and internal GitLab while rejecting unknown hosts", () => {
+test("repository allowlist rejects internal GitLab by default with archive hint and accepts opt-in hosts", () => {
   const w = useDeployment();
   assert.ok(w.options.value.gitHosts.includes("github.com"));
-  assert.ok(w.options.value.gitHosts.includes("gitlab.yc345.tv"));
-  w.form.repository = "https://gitlab.yc345.tv/fengyang1/owsc.git";
-  assert.equal(w.errors.value[1], "");
+  assert.ok(!w.options.value.gitHosts.includes("gitlab.yc345.tv"));
+  w.form.repository = "https://gitlab.yc345.tv/hr/owsc.git";
+  assert.match(w.errors.value[1], /无法直连内网 GitLab/);
+  assert.match(w.errors.value[1], /上传压缩包/);
   w.form.repository = "https://github.com/IXYTYXI/onion_community.git";
   assert.equal(w.errors.value[1], "");
   w.form.repository = "https://unknown.example.com/team/repo.git";
-  assert.match(w.errors.value[1], /gitlab\.yc345\.tv/);
+  assert.match(w.errors.value[1], /github\.com/);
+  w.options.value = { ...w.options.value, gitHosts: ["github.com", "gitlab.yc345.tv"] };
+  w.form.repository = "https://gitlab.yc345.tv/hr/owsc.git";
+  assert.equal(w.errors.value[1], "");
 });
 
 test("archive mode enforces 10 MB limit, uploads binary archive, and submits pinned digest", async () => {
@@ -372,7 +376,7 @@ test("archive mode enforces 10 MB limit, uploads binary archive, and submits pin
     w.options.value = {
       executionEnabled: true,
       baseDomain: "awesome.guanghexinzhi.cn",
-      gitHosts: ["github.com", "gitlab.yc345.tv"],
+      gitHosts: ["github.com", "gitlab.com"],
       archiveMaxBytes: MAX_ARCHIVE_BYTES,
     };
     await w.next(); // step 0 -> 1

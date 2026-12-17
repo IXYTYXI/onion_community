@@ -503,7 +503,7 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                   <span class="application-icon"><Icon name="blocks" /></span>
                   <div>
                     <strong>新的开始</strong>
-                    <p>支持连接 GitHub / 内网 GitLab 仓库，或直接上传 ≤ 10 MB 的代码压缩包。</p>
+                    <p>支持连接公网 GitHub 仓库，或直接上传 ≤ 10 MB 的代码压缩包。</p>
                   </div>
                 </div>
               </template>
@@ -542,7 +542,7 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
 
                 <template v-if="form.sourceMode === 'git'">
                   <label for="deploy-repository"
-                    >GitHub / GitLab 仓库地址
+                    >GitHub 仓库地址
                     <span class="required-star">*</span></label
                   >
                   <div class="deploy-input-wrap">
@@ -553,15 +553,15 @@ onBeforeRouteLeave(() => !hasPendingSecretInput() || window.confirm("已填写�
                       required
                       autocomplete="off"
                       spellcheck="false"
-                      placeholder="https://gitlab.yc345.tv/group/project.git 或 https://github.com/team/project.git"
+                      placeholder="https://github.com/team/project.git"
                       :aria-invalid="touched[1] && !!errors[1]"
                       aria-describedby="repository-help repository-error"
                       @blur="touched[1] = true"
                     />
                   </div>
                   <p id="repository-help" class="field-help">
-                    默认部署 <code>main</code> 分支，无需填写版本。同时支持内网
-                    GitLab（<code>gitlab.yc345.tv</code>）与公网 GitHub（<code>github.com</code>）仓库。
+                    默认部署 <code>main</code> 分支，无需填写版本。支持公网
+                    GitHub（<code>github.com</code>）仓库；内网 GitLab 或私有项目请切换上方「上传压缩包」部署。
                   </p>
                 </template>
 
